@@ -33,6 +33,10 @@ from config import (
     TIMEOUT,
 )
 
+
+def _is_sent_status(status: str) -> bool:
+    return "enviado" in (status or "").casefold()
+
 # Ruta base de este archivo
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 JS_DIR = os.path.join(BASE_DIR, "js")
@@ -263,10 +267,9 @@ class LiverpoolService:
             spans = row.find_elements(By.TAG_NAME, "span")
             for sp in spans:
                 txt = sp.text.strip()
-                if txt:
-                    if "Pendiente" in txt or "Entregado" in txt or "Listo" in txt:
-                        estado = txt
-                        break
+                if any(value in txt.casefold() for value in ("pendiente", "entregado", "listo", "enviado")):
+                    estado = txt
+                    break
 
             orders.append(
                 Order(
@@ -426,6 +429,9 @@ class LiverpoolService:
 
                     # 3. Si está en rango -> Guardar
                     if start_date_str <= o.fecha_clave <= end_date_str:
+                        if _is_sent_status(o.estado):
+                            self.log(f"Pedido {o.order_id} ignorado porque su estado es '{o.estado}'.")
+                            continue
                         if o.order_id in seen_ids:
                             continue
                         seen_ids.add(o.order_id)
@@ -940,10 +946,12 @@ class LiverpoolService:
         batch: DayBatch,
         day_dir: Path,
         driver: Optional[webdriver.Edge] = None,
+        accept_orders: bool = True,
     ):
         """
         Identifica pedidos sin PDF en <day_dir>/guias y reintenta descargarlos.
         Si 'driver' es None, se instancia uno nuevo (y se cierra al final).
+        Cuando accept_orders=False, descarga sin buscar ni pulsar "Aceptar".
         """
         guides_dir = day_dir / "guias"
         if not guides_dir.exists():
@@ -973,24 +981,33 @@ class LiverpoolService:
             local_driver = True
         
         wait = WebDriverWait(driver, self._timeout)
-        download_dir: Path = getattr(
-            self.config,
-            "download_dir",
-            Path.home() / "Downloads",
-        )
+        download_dir = self.config.download_dir or (Path.home() / "Downloads")
 
         try:
             total = len(missing_orders)
             for idx, order in enumerate(missing_orders, start=1):
                 self.log(f"  [RETRY] Procesando {order.order_id} ({idx}/{total})")
                 try:
-                    self._accept_and_download_for_order(
-                        driver=driver,
-                        wait=wait,
-                        order=order,
-                        day_dir=day_dir,
-                        download_dir=download_dir,
-                    )
+                    if accept_orders:
+                        self._accept_and_download_for_order(
+                            driver=driver,
+                            wait=wait,
+                            order=order,
+                            day_dir=day_dir,
+                            download_dir=download_dir,
+                        )
+                    else:
+                        driver.get(order.url)
+                        wait.until(EC.presence_of_element_located(
+                            (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
+                        ))
+                        self._download_guide_only(
+                            driver=driver,
+                            wait=wait,
+                            order=order,
+                            day_dir=day_dir,
+                            download_dir=download_dir,
+                        )
                 except Exception as e:
                     self.log(f"    [ERROR RETRY] Falló reintento de {order.order_id}: {e}")
 
@@ -1201,7 +1218,7 @@ class LiverpoolService:
             self.log("No hay fechas seleccionadas para procesar antiguos.")
             return
 
-        download_dir: Path = getattr(self.config, "download_dir", Path.home() / "Downloads")
+        download_dir = self.config.download_dir or (Path.home() / "Downloads")
         download_dir.mkdir(parents=True, exist_ok=True)
 
         driver = self._init_driver()
@@ -1212,6 +1229,14 @@ class LiverpoolService:
                 batch = days.get(date)
                 if not batch or not batch.orders:
                     self.log(f"No hay pedidos en memoria para la fecha {date}. Primero escanea.")
+                    continue
+
+                sent_count = sum(_is_sent_status(order.estado) for order in batch.orders)
+                batch.orders = [order for order in batch.orders if not _is_sent_status(order.estado)]
+                if sent_count:
+                    self.log(f"[{date}] Se ignoraron {sent_count} pedido(s) con estado Enviado.")
+                if not batch.orders:
+                    self.log(f"No hay pedidos atrasados por procesar para la fecha {date}.")
                     continue
 
                 self.log(f"\n=== Procesando pedidos antiguos para {date} ===")
@@ -1260,7 +1285,7 @@ class LiverpoolService:
 
                 # 3. Generar Outputs
                 # Reintentar guías faltantes
-                self._retry_missing_guides(batch, day_dir, driver)
+                self._retry_missing_guides(batch, day_dir, driver, accept_orders=False)
 
                 # Generar Excel y PDF visual
                 self._generate_outputs_for_day(batch, day_dir)

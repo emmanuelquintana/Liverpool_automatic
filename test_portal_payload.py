@@ -1,5 +1,8 @@
+import os
+from unittest.mock import patch
+
 from models import DayBatch, Order, ShipmentInfo
-from portal_client import build_payload
+from portal_client import build_payload, get_portal_token
 
 
 batch = DayBatch("2026-09-12", [Order(
@@ -12,4 +15,17 @@ batch = DayBatch("2026-09-12", [Order(
 )])
 payload = build_payload({batch.date: batch}, [batch.date])
 assert payload["days"][0]["orders"][0]["shipments"][0]["carrier"] == "UPS"
+
+with patch.dict(os.environ, {"KODAURA_PORTAL_TOKEN": " env-token "}, clear=True):
+    assert get_portal_token() == "env-token"
+
+with (
+    patch.dict(os.environ, {}, clear=True),
+    patch("portal_client.sys.platform", "darwin"),
+    patch("portal_client.subprocess.run") as run,
+):
+    run.return_value.returncode = 0
+    run.return_value.stdout = "keychain-token\n"
+    assert get_portal_token() == "keychain-token"
+
 print("portal payload: ok")
