@@ -316,6 +316,7 @@ _EVENT_LABELS = {
     "scan_old": "Escaneo (antiguos)",
     "process_dry_run": "Fase 1 - Procesar",
     "accept_download": "Fase 2 - Aceptar/Descargar",
+    "download_labels": "Solo descargar guías",
     "merge_labels": "Unir PDFs",
     "process_old": "Antiguos",
     "reprocess": "Reproceso",

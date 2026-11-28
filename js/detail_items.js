@@ -1,6 +1,6 @@
 return (function() {
     const items = [];
-    const nameNodes = document.querySelectorAll('div[class*="_OrderItem_item_name__"]');
+    const nameNodes = itemNameNodes();
 
     nameNodes.forEach((nameDiv, index) => {
         const title = (nameDiv.textContent || "").trim();
@@ -15,7 +15,8 @@ return (function() {
         const details = {};
 
         // Contenedor del ítem (tarjeta completa)
-        let container = nameDiv.closest('div[class*="_OrderItem_item__"]') || nameDiv.parentElement;
+        const container = itemParts(nameDiv)?.detail ||
+            nameDiv.closest('[class*="_OrderItem_item__"]') || nameDiv.parentElement;
         if (container) {
             containerClass = container.className;
 

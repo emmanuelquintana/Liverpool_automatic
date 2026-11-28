@@ -1,11 +1,17 @@
 # services.py
+import base64
 import os
 import re
 import time
 import io
 import shutil
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Lock
 from typing import Dict, List, Callable, Optional
+from uuid import uuid4
 
 from PIL import Image  # Para convertir GIF a PDF
 from selenium import webdriver
@@ -13,7 +19,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.edge.service import Service as EdgeService
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import NoSuchElementException, JavascriptException, TimeoutException
+from selenium.common.exceptions import NoSuchElementException, TimeoutException, WebDriverException
 
 from PyPDF2 import PdfMerger, PdfReader, PdfWriter
 
@@ -23,7 +29,7 @@ from PIL import Image as PILImage
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
-from models import AppConfig, DayBatch, Order, OrderItem, ShipmentInfo
+from models import AppConfig, DayBatch, Order, OrderItem, ShipmentInfo, valid_tracking_number
 from email_delivery import send_print_files_and_copy_guides
 import json
 import logging
@@ -46,6 +52,8 @@ with open(os.path.join(JS_DIR, "detail_items.js"), "r", encoding="utf-8") as f:
 
 with open(os.path.join(JS_DIR, "item_capture_rect.js"), "r", encoding="utf-8") as f:
     ITEM_CAPTURE_RECT_JS = f.read()
+
+DETAIL_ITEMS_JS = ITEM_CAPTURE_RECT_JS + "\n" + DETAIL_ITEMS_JS
 
 
 class LiverpoolService:
@@ -108,6 +116,14 @@ class LiverpoolService:
         if self.config.edge_user_data_dir:
             options.add_argument(f"--user-data-dir={self.config.edge_user_data_dir}")
         options.add_argument("--start-maximized")
+        # Restablecer también en modo normal: Edge guarda las preferencias del perfil.
+        download_dir = self.config.download_dir or (Path.home() / "Downloads")
+        download_dir.mkdir(parents=True, exist_ok=True)
+        options.add_experimental_option("prefs", {
+            "download.default_directory": str(download_dir.resolve()),
+            "download.prompt_for_download": False,
+            "plugins.always_open_pdf_externally": True,
+        })
 
         if self.config.headless:
             options.add_argument("--headless=new")
@@ -242,7 +258,10 @@ class LiverpoolService:
         y devuelve una lista de Order (sin items).
         """
         orders: List[Order] = []
-        rows = driver.find_elements(By.XPATH, "//table//tbody//tr")
+        rows = driver.find_elements(
+            By.XPATH,
+            "//table//tbody//tr[not(td[@id='row-cell-5' and normalize-space(.)='Fulfillment'])]",
+        )
 
         for row in rows:
             try:
@@ -286,8 +305,8 @@ class LiverpoolService:
 
     def scan_orders(self) -> Dict[str, DayBatch]:
         """
-        Escanea /orders mientras haya al menos un 'Pendiente de aceptación'
-        en la página actual. Se detiene cuando una página no tiene ninguno.
+        Escanea /orders hasta que una página con pedidos fuera de Fulfillment
+        no tenga ninguno en 'Pendiente de aceptación'.
         Devuelve dict[fecha -> DayBatch] solo con pendientes.
         """
         days: Dict[str, DayBatch] = {}
@@ -329,8 +348,7 @@ class LiverpoolService:
                     f"{'con' if page_has_pending else 'sin'} pendientes de aceptación."
                 )
 
-                # Si ya no hay pendientes en esta página, paramos aquí
-                if not page_has_pending:
+                if orders_page and not page_has_pending:
                     self.log(
                         "Se encontró una página sin 'Pendiente de aceptación'. "
                         "Se detiene el paginado."
@@ -409,9 +427,6 @@ class LiverpoolService:
                 self.log(f"Escaneando página {page_index} (Rango {start_date_str} - {end_date_str})...")
                 orders_page = self._collect_orders_from_table(driver)
                 
-                if not orders_page:
-                    self.log("Página vacía. Fin del escaneo.")
-                    break
 
                 for o in orders_page:
                     if not o.fecha_clave:
@@ -503,10 +518,12 @@ class LiverpoolService:
 
     def _get_items_from_detail(self, driver: webdriver.Edge) -> List[OrderItem]:
         """
-        Obtiene los ítems del detalle ejecutando el JS de js/detail_items.js
-        (es el mismo que usabas en consola).
+        Espera y obtiene los artículos visibles del detalle de Liverpool.
         """
-        raw_items = driver.execute_script(DETAIL_ITEMS_JS) or []
+        raw_items = WebDriverWait(driver, self._timeout).until(
+            lambda browser: browser.execute_script(DETAIL_ITEMS_JS),
+            message="No se encontraron artículos visibles en el detalle.",
+        )
         self.log(f"  [DEBUG] JS devolvió {len(raw_items)} ítems.")
 
         items: List[OrderItem] = []
@@ -554,7 +571,10 @@ class LiverpoolService:
 
         for item_idx, item in enumerate(order.items):
             img_path = order_dir / f"{order.order_id}_item{item_idx + 1}.png"
-            ok = take_item_screenshot(driver, item_idx, str(img_path), logger=self.log)
+            item.screenshot_path = None
+            ok = take_item_screenshot(
+                driver, item_idx, str(img_path), logger=self.log, expected_title=item.title,
+            )
             if not ok:
                 self.log(
                     f"    [ERROR] Screenshot item {item_idx + 1} "
@@ -656,29 +676,7 @@ class LiverpoolService:
                             order.status = "skipped"
                             continue
 
-                        # --- Esperar a que carguen los ítems del pedido ---
-                        try:
-                            wait.until(
-                                EC.presence_of_element_located(
-                                    (
-                                        By.CSS_SELECTOR,
-                                        'div[class*="_OrderItem_item_name__"]',
-                                    )
-                                )
-                            )
-                        except Exception:
-                            self.log(
-                                "  [WARN] No se encontraron nodos de nombre de ítem "
-                                "en el DOM. Se marca como error y se continúa."
-                            )
-                            order.status = "error_no_items_dom"
-                            continue
-
-                        # Obtener ítems del detalle
-                        items = self._get_items_from_detail(driver)
-                        if not items:
-                            self.log("  [WARN] No se detectaron ítems en detalle.")
-                        order.items = items
+                        order.items = self._get_items_from_detail(driver)
 
                         # Screenshots por ítem
                         self._take_item_screenshots(driver, order, day_dir)
@@ -701,6 +699,7 @@ class LiverpoolService:
         self,
         days: Dict[str, DayBatch],
         selected_dates: List[str],
+        accept_orders: bool = True,
     ):
         """
         Fase 2:
@@ -712,10 +711,15 @@ class LiverpoolService:
           * Descarga la 'Etiqueta de Envío'
           * Mueve el PDF a <base>/<fecha>/guias/<order_id>.pdf
         - Al final, une todas las guías del día en un solo PDF GUIAS_<fecha>.pdf
+        Con accept_orders=False, entra directo a Documentos sin buscar aceptación.
         """
         if not selected_dates:
             self.log("No hay fechas seleccionadas para Fase 2.")
             return
+
+        total = sum(len(days[date].orders) for date in selected_dates if date in days)
+        if total > 10:
+            return self._process_labels_parallel(days, selected_dates, accept_orders)
 
         driver = self._init_driver()
         wait = WebDriverWait(driver, self._timeout)
@@ -730,7 +734,8 @@ class LiverpoolService:
                 if not batch:
                     continue
 
-                self.log(f"\n=== Fase 2: Aceptar + descargar etiquetas para el día {date} ===")
+                action = "Aceptar + descargar" if accept_orders else "Solo descargar"
+                self.log(f"\n=== Fase 2: {action} etiquetas para el día {date} ===")
 
                 day_dir = self.config.base_dir / date
                 day_dir.mkdir(parents=True, exist_ok=True)
@@ -741,27 +746,130 @@ class LiverpoolService:
                     if self._is_cancelled():
                         self.log("  [INFO] Operación cancelada por el usuario.")
                         return
-                    self._notify_progress(idx, total_orders, f"Aceptando {order.order_id}")
+                    action = "Aceptando" if accept_orders else "Descargando"
+                    self._notify_progress(idx, total_orders, f"{action} {order.order_id}")
                     self.log(f"[{date}] (F2) Pedido {order.order_id} ({idx}/{total_orders})")
                     try:
-                        self._accept_and_download_for_order(
-                            driver=driver,
-                            wait=wait,
-                            order=order,
-                            day_dir=day_dir,
-                            download_dir=download_dir,
-                        )
+                        self._process_label_for_order(
+                            driver, wait, order, day_dir, download_dir, accept_orders)
                     except Exception as e:
                         self.log(f"  [ERROR F2] Pedido {order.order_id}: {e}")
 
                 # Reintentar guías faltantes (1 vez)
-                self._retry_missing_guides(batch, day_dir, driver)
+                self._retry_missing_guides(batch, day_dir, driver, accept_orders=accept_orders)
 
                 # Unir todas las guías de este día en un solo PDF (usando el orden de batch.orders)
                 self._merge_labels_for_day(batch, day_dir, phase_label="F2")
 
         finally:
             self._cleanup_driver(driver)
+
+    def _process_label_for_order(self, driver, wait, order, day_dir, download_dir, accept_orders):
+        if accept_orders:
+            self._accept_and_download_for_order(
+                driver=driver, wait=wait, order=order,
+                day_dir=day_dir, download_dir=download_dir)
+        else:
+            driver.get(order.url)
+            wait.until(EC.presence_of_element_located(
+                (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
+            ))
+            self._download_guide_only(
+                driver=driver, wait=wait, order=order,
+                day_dir=day_dir, download_dir=download_dir)
+
+    def _process_labels_parallel(self, days, selected_dates, accept_orders):
+        jobs = Queue()
+        seen = set()
+        for date in selected_dates:
+            for order in days.get(date, DayBatch(date)).orders:
+                if order.order_id in seen:
+                    raise RuntimeError(f"El pedido {order.order_id} está duplicado en la selección. Revisa la lista antes de procesar.")
+                seen.add(order.order_id)
+                jobs.put((date, order))
+
+        total = jobs.qsize()
+        first_order = next(order for date in selected_dates if date in days for order in days[date].orders)
+        download_root = self.config.base_dir / ".parallel-downloads" / uuid4().hex
+        startup_lock, progress_lock = Lock(), Lock()
+        completed = 0
+        self.log(f"[PARALELO] {total} pedidos: se usarán 2 navegadores con descargas separadas.")
+
+        def run_browser(number):
+            nonlocal completed
+            profile = self.config.edge_user_data_dir
+            if number == 2 and profile:
+                profile = Path(str(profile) + "-worker-2")
+            worker = LiverpoolService(
+                replace(self.config, edge_user_data_dir=profile,
+                        download_dir=download_root / f"browser-{number}"),
+                input_callback=self.input_callback, cancel_event=self.cancel_event)
+            worker.log = lambda message: self.log(f"[Navegador {number}] {message}")
+            driver = None
+            assigned = {}
+            try:
+                # Los perfiles no se comparten; el inicio de sesión se atiende de uno en uno.
+                with startup_lock:
+                    if self._is_cancelled() or jobs.empty():
+                        return
+                    driver = worker._init_driver()
+                    worker.log("Preparando sesión. Si aparece el acceso, inicia sesión en esta ventana.")
+                    if worker.input_callback:
+                        driver.get(LIVERPOOL_ORDERS_URL)
+                        worker._check_and_handle_login(driver)
+                    driver.get(first_order.url)
+                    wait = WebDriverWait(driver, self._timeout)
+                    wait.until(lambda browser: self._is_cancelled() or jobs.empty() or browser.find_elements(
+                        By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
+                    )
+
+                while not self._is_cancelled():
+                    try:
+                        date, order = jobs.get_nowait()
+                    except Empty:
+                        break
+                    assigned.setdefault(date, DayBatch(date)).orders.append(order)
+                    day_dir = self.config.base_dir / date
+                    day_dir.mkdir(parents=True, exist_ok=True)
+                    worker.log(f"[{date}] Pedido {order.order_id}")
+                    try:
+                        worker._process_label_for_order(
+                            driver, wait, order, day_dir, worker.config.download_dir, accept_orders)
+                    except Exception as error:
+                        worker.log(f"[ERROR F2] Pedido {order.order_id}: {error}")
+                    finally:
+                        with progress_lock:
+                            completed += 1
+                            self._notify_progress(completed, total, f"Navegador {number}: {order.order_id}")
+
+                # Cada navegador reintenta únicamente los pedidos que tomó de la cola.
+                for date, batch in assigned.items():
+                    worker._retry_missing_guides(
+                        batch, self.config.base_dir / date, driver, accept_orders=accept_orders)
+            finally:
+                if driver is not None:
+                    worker._cleanup_driver(driver)
+
+        errors = []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(run_browser, number) for number in (1, 2)]
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as error:
+                    errors.append(error)
+                    self.log(f"[WARN PARALELO] Un navegador no pudo continuar: {error}")
+
+        # Ningún navegador escribe el PDF unido mientras otro sigue descargando.
+        for date in selected_dates:
+            batch = days.get(date)
+            if batch:
+                self._merge_labels_for_day(batch, self.config.base_dir / date, phase_label="F2")
+        if not self._is_cancelled() and (not jobs.empty() or completed < total):
+            raise RuntimeError(
+                f"Quedaron {total - completed} pedidos sin procesar. "
+                "Las guías descargadas se conservaron. Revisa la sesión de los navegadores."
+            ) from (errors[0] if errors else None)
 
     def sync_shipments(self, days: Dict[str, DayBatch], selected_dates: List[str]) -> dict:
         """Abre Envío de cada pedido y actualiza sus guías sin aceptar ni descargar."""
@@ -787,6 +895,7 @@ class LiverpoolService:
                     self._check_and_handle_login(driver)
                     count = self._capture_shipments_from_shipping_tab(driver, order)
                     result["shipments"] += count
+                    result["errors"] += int(count == 0)
                     result["orders_with_shipments"] += int(count > 0)
                 except Exception as error:
                     result["errors"] += 1
@@ -838,8 +947,6 @@ class LiverpoolService:
 
                         # 2. Tomar screenshots (sin validar status)
                         try:
-                            # Esperar carga items
-                            wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, 'div[class*="_OrderItem_item_name__"]')))
                             order.items = self._get_items_from_detail(driver)
                             self._take_item_screenshots(driver, order, day_dir)
                             order.status = "ok"
@@ -986,28 +1093,13 @@ class LiverpoolService:
         try:
             total = len(missing_orders)
             for idx, order in enumerate(missing_orders, start=1):
+                if self._is_cancelled():
+                    self.log("  [INFO] Operación cancelada por el usuario.")
+                    return
                 self.log(f"  [RETRY] Procesando {order.order_id} ({idx}/{total})")
                 try:
-                    if accept_orders:
-                        self._accept_and_download_for_order(
-                            driver=driver,
-                            wait=wait,
-                            order=order,
-                            day_dir=day_dir,
-                            download_dir=download_dir,
-                        )
-                    else:
-                        driver.get(order.url)
-                        wait.until(EC.presence_of_element_located(
-                            (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
-                        ))
-                        self._download_guide_only(
-                            driver=driver,
-                            wait=wait,
-                            order=order,
-                            day_dir=day_dir,
-                            download_dir=download_dir,
-                        )
+                    self._process_label_for_order(
+                        driver, wait, order, day_dir, download_dir, accept_orders)
                 except Exception as e:
                     self.log(f"    [ERROR RETRY] Falló reintento de {order.order_id}: {e}")
 
@@ -1260,8 +1352,6 @@ class LiverpoolService:
 
                         # B) Tomar screenshots (lógica reutilizada de Dry-Run)
                         try:
-                            # Esperar items
-                            wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, 'div[class*="_OrderItem_item_name__"]')))
                             items_list = self._get_items_from_detail(driver)
                             order.items = items_list
                             # Screenshots
@@ -1570,7 +1660,7 @@ class LiverpoolService:
         )
 
     def _capture_shipments_from_shipping_tab(self, driver: webdriver.Edge, order: Order):
-        """Lee la tabla Envío de Liverpool; el rastreo posterior ocurre en el servidor."""
+        """Wait for shipping values, not merely the presence of MUI's loading rows."""
         try:
             tab = WebDriverWait(driver, 12).until(
                 EC.element_to_be_clickable((
@@ -1579,42 +1669,41 @@ class LiverpoolService:
                 ))
             )
             driver.execute_script("arguments[0].click();", tab)
-            rows = WebDriverWait(driver, 12).until(
-                EC.presence_of_all_elements_located((
-                    By.XPATH,
-                    "//table[.//th[contains(normalize-space(.),'No. de rastreo')]]//tbody/tr",
-                ))
-            )
-        except Exception as e:
-            self.log(f"  [WARN ENVÍO] No se pudo leer la pestaña Envío: {e}")
+            script = Path(JS_DIR, "shipping_table.js").read_text(encoding="utf-8")
+            previous, stable_since = [], 0.0
+
+            def shipping_loaded(browser):
+                nonlocal previous, stable_since
+                current = browser.execute_script(script) or []
+                if current != previous:
+                    previous, stable_since = current, time.monotonic()
+                return current if current and time.monotonic() - stable_since >= 0.8 else False
+
+            captured = WebDriverWait(driver, 25, poll_frequency=0.3).until(shipping_loaded)
+            shipments = []
+            seen = set()
+            for entry in captured:
+                number = entry["tracking_number"]
+                if number in seen:
+                    continue
+                seen.add(number)
+                entry["tracking_url"] = entry.get("tracking_url") or self._tracking_url(entry["carrier"], number)
+                shipments.append(ShipmentInfo(**entry))
+        except TimeoutException:
+            self.log("  [WARN ENVÍO] Liverpool no cargó un número de rastreo válido en 25 s. Se conservan las guías anteriores; vuelve a Procesar envíos.")
+            return 0
+        except Exception as error:
+            self.log(f"  [WARN ENVÍO] No se pudo leer la pestaña Envío: {error}")
             return 0
 
-        shipments = []
-        for row in rows:
-            cells = row.find_elements(By.TAG_NAME, "td")
-            if len(cells) < 6:
-                continue
-            carrier = cells[0].text.strip().replace("_MKP", "")
-            tracking_number = cells[3].text.strip()
-            if not tracking_number:
-                continue
-            links = cells[5].find_elements(By.CSS_SELECTOR, "a[href]")
-            url = links[0].get_attribute("href") if links else self._tracking_url(carrier, tracking_number)
-            shipments.append(ShipmentInfo(
-                carrier=carrier,
-                guide_status=cells[1].text.strip(),
-                guide_type=cells[2].text.strip(),
-                tracking_number=tracking_number,
-                tracking_url=url,
-                logistics_charge_status=cells[4].text.strip(),
-            ))
-
-        if shipments:
-            order.shipments = shipments
-            self.log(f"  [OK ENVÍO] {len(shipments)} guía(s) capturada(s): {', '.join(s.tracking_number for s in shipments)}")
-        else:
-            self.log("  [WARN ENVÍO] Liverpool mostró Envío, pero no se encontró un número de rastreo.")
+        # Preserve earlier guides if Liverpool temporarily renders only part of an order.
+        known = {shipment.tracking_number: shipment for shipment in order.shipments
+                 if valid_tracking_number(shipment.tracking_number)}
+        known.update({shipment.tracking_number: shipment for shipment in shipments})
+        order.shipments = list(known.values())
+        self.log(f"  [OK ENVÍO] {len(shipments)} guía(s) capturada(s): {', '.join(s.tracking_number for s in shipments)}")
         return len(shipments)
+
 
     @staticmethod
     def _tracking_url(carrier: str, tracking_number: str) -> str:
@@ -2053,230 +2142,53 @@ class LiverpoolService:
 
 # ---------- Función helper global para screenshots por ítem ----------
 
-def take_item_screenshot(driver, item_index: int, out_path: str, logger=print) -> bool:
-    """
-    Toma un screenshot recortado del ítem:
-    - Imagen
-    - Título
-    - Bloque 'Detalle del producto'
-    Usa el rectángulo unificado devuelto por item_capture_rect.js.
-    Si no se logra ajustar el rect completo al viewport, igualmente se
-    usa el último rect_info válido para no perder la imagen.
-    """
+def take_item_screenshot(driver, item_index: int, out_path: str, logger=print, *, expected_title="") -> bool:
+    """Captura la ficha completa fuera de los paneles que recortan el contenido."""
+    stage = None
     try:
-        # Asegurar que el ítem esté más o menos visible
-        title_elems = driver.find_elements(
-            By.CSS_SELECTOR, 'div[class*="_OrderItem_item_name__"]'
+        wait = WebDriverWait(driver, 8, poll_frequency=0.2)
+        stage = wait.until(
+            lambda browser: browser.execute_script(
+                ITEM_CAPTURE_RECT_JS + "\nreturn stageItemCapture(...arguments);", item_index, expected_title,
+            ),
+            message="No se detectó una ficha con título, foto cargada y detalle del producto.",
         )
-        total_titles = len(title_elems)
-        if item_index >= total_titles:
-            logger(
-                f"    [WARN] Índice {item_index} fuera de rango para títulos "
-                f"({total_titles})"
-            )
-            return False
+        frame = wait.until(
+            lambda browser: browser.execute_script(
+                ITEM_CAPTURE_RECT_JS + "\nreturn measureItemCapture(arguments[0]);", stage,
+            ),
+            message="No se pudo medir la ficha completa.",
+        )
+        clip = frame["clip"]
+        result = driver.execute_cdp_cmd("Page.captureScreenshot", {
+            "format": "png", "fromSurface": True, "captureBeyondViewport": True, "clip": clip,
+        })
+        png = base64.b64decode(result["data"], validate=True)
+        with PILImage.open(io.BytesIO(png)) as image:
+            image.load()
+            width, height = image.size
+        expected_width = clip["width"] * frame["dpr"]
+        expected_height = clip["height"] * frame["dpr"]
+        if abs(width - expected_width) > 1 or abs(height - expected_height) > 1:
+            raise ValueError(f"Captura incompleta: {width}x{height}, se esperaba {expected_width:g}x{expected_height:g}.")
 
-        # Intentar scrollear al contenedor raíz del ítem para que se vea completo
+        target = Path(out_path)
+        temporary = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
         try:
-            title_el = title_elems[item_index]
-            # Buscamos el ancestro 'MuiGrid-container' más cercano
-            root_el = title_el.find_element(
-                By.XPATH, "./ancestor::div[contains(@class, 'MuiGrid-container')][1]"
-            )
+            temporary.write_bytes(png)
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
 
-            # 1. Intentar buscar la imagen y scrollear a ella para activar lazy loading
-            try:
-                img_el = root_el.find_element(By.CSS_SELECTOR, ".MuiCardMedia-root, img[src]")
-                driver.execute_script(
-                    """
-                    const img = arguments[0];
-                    if (img.tagName && img.tagName.toLowerCase() === 'img') {
-                        img.loading = 'eager';
-                    }
-                    img.scrollIntoView({block: 'center', inline: 'nearest'});
-                    """,
-                    img_el,
-                )
-
-                for _ in range(10):
-                    loaded = driver.execute_script(
-                        """
-                        const el = arguments[0];
-                        if (!el) return false;
-                        if (el.tagName && el.tagName.toLowerCase() === 'img') {
-                            return el.complete && el.naturalWidth > 0;
-                        }
-                        const img = el.querySelector && el.querySelector('img[src]');
-                        return !img || (img.complete && img.naturalWidth > 0);
-                        """,
-                        img_el,
-                    )
-                    if loaded:
-                        break
-                    time.sleep(0.2)
-            except Exception:
-                pass  # Si no hay imagen o falla, seguimos
-
-            # 2. Scroll al top del elemento raíz para la captura
-            driver.execute_script("arguments[0].scrollIntoView(true);", root_el)
-            # Ajuste por header pegajoso (aprox 120px hacia arriba)
-            driver.execute_script("window.scrollBy(0, -120);")
-
-        except Exception as e:
-            logger(f"    [DEBUG] Falló scroll al root, fallback a center title: {e}")
-            driver.execute_script(
-                "arguments[0].scrollIntoView({block: 'center'});",
-                title_elems[item_index],
-            )
-
-        # Aumentamos tiempo de espera para asegurar renderizado
-        time.sleep(1.0)
-
-        try:
-            viewport_height = driver.execute_script(
-                "return window.innerHeight || document.documentElement.clientHeight;"
-            )
-        except JavascriptException:
-            viewport_height = 900  # fallback
-    except JavascriptException as e:
-        logger(f"    [ERROR] Al preparar scroll del ítem {item_index + 1}: {e}")
-        return False
-
-    rect_info = None
-
-    # Hasta 3 intentos para que el rect completo quepa dentro del viewport
-    for attempt in range(3):
-        try:
-            candidate = driver.execute_script(ITEM_CAPTURE_RECT_JS, item_index)
-        except JavascriptException as e:
-            logger(f"    [ERROR] JS rect ítem {item_index + 1}: {e}")
-            return False
-
-        logger(
-            f"    [DEBUG] rect_info JS ítem {item_index + 1} (intento {attempt + 1}): {candidate}"
-        )
-
-        if not candidate:
-            logger(f"    [WARN] JS devolvió null/undefined para ítem {item_index + 1}")
-            return False
-
-        if isinstance(candidate, dict) and candidate.get("ok") is False:
-            logger(
-                f"    [WARN] JS reportó error para ítem {item_index + 1}: {candidate}"
-            )
-            return False
-
-        if not (isinstance(candidate, dict) and candidate.get("ok")):
-            logger(
-                f"    [WARN] Formato inesperado de rect_info para ítem {item_index + 1}: "
-                f"type={type(candidate)}"
-            )
-            return False
-
-        rect_info = candidate
-
-        try:
-            top = float(rect_info.get("top", 0))
-            height = float(rect_info.get("height", 0))
-        except Exception as e:
-            logger(
-                f"    [ERROR] No se pudieron leer coordenadas para ítem "
-                f"{item_index + 1}: {e}"
-            )
-            return False
-
-        bottom = top + height
-
-        # ¿Ya cabe completo en el viewport?
-        if top >= 0 and bottom <= viewport_height:
-            break
-
-        # Ajustar scroll y reintentar
-        delta = 0
-        if bottom > viewport_height:
-            delta = bottom - viewport_height + 20  # bajar
-        elif top < 0:
-            delta = top - 20  # subir (valor negativo)
-
-        logger(
-            f"    [DEBUG] Ajustando scroll (delta={delta}) para ítem {item_index + 1}."
-        )
-        try:
-            driver.execute_script("window.scrollBy(0, arguments[0]);", delta)
-        except JavascriptException as e:
-            logger(
-                f"    [DEBUG] Error al hacer scroll de ventana para ítem "
-                f"{item_index + 1}: {e}. Se usará el rect actual."
-            )
-            break
-
-        time.sleep(0.4)
-    else:
-        logger(
-            f"    [WARN] No se pudo ajustar el rect al viewport en 3 intentos "
-            f"para ítem {item_index + 1}. Se usará el último rect disponible."
-        )
-
-    if rect_info is None:
-        logger(
-            f"    [WARN] No se obtuvo ningún rect_info válido para ítem "
-            f"{item_index + 1}."
-        )
-        return False
-
-    try:
-        left = float(rect_info.get("left", 0))
-        top = float(rect_info.get("top", 0))
-        width = float(rect_info.get("width", 0))
-        height = float(rect_info.get("height", 0))
-    except Exception as e:
-        logger(
-            f"    [ERROR] No se pudieron leer coordenadas finales para ítem "
-            f"{item_index + 1}: {e}"
-        )
-        return False
-
-    if width <= 0 or height <= 0:
-        logger(
-            f"    [WARN] Rect final inválido para ítem {item_index + 1}: "
-            f"left={left}, top={top}, width={width}, height={height}"
-        )
-        return False
-
-    try:
-        # 1. Obtener devicePixelRatio para corregir resoluciones (DPR)
-        try:
-            dpr = driver.execute_script("return window.devicePixelRatio || 1;")
-        except Exception:
-            dpr = 1.0
-
-        # 2. Screenshot del viewport y recorte con Pillow
-        png = driver.get_screenshot_as_png()
-        img = PILImage.open(io.BytesIO(png))
-        img_w, img_h = img.size
-
-        # 3. Escalar las coordenadas CSS a píxeles físicos
-        l = max(0, int(left * dpr))
-        t = max(0, int(top * dpr))
-        r = min(img_w, int((left + width) * dpr))
-        b = min(img_h, int((top + height) * dpr))
-
-        if r <= l or b <= t:
-            logger(
-                f"    [WARN] Rect fuera de rango para ítem {item_index + 1}: "
-                f"{(l, t, r, b)} (img: {img_w}x{img_h})"
-            )
-            return False
-
-        cropped = img.crop((l, t, r, b))
-        cropped.save(out_path)
-
-        logger(
-            f"    [INFO] Screenshot OK ítem {item_index + 1}: "
-            f"{(l, t, r, b)} sobre imagen {img_w}x{img_h}"
-        )
+        logger(f"    [INFO] Captura completa ítem {item_index + 1}: {width}x{height}")
         return True
-
-    except Exception as e:
-        logger(f"    [ERROR] Al generar screenshot del ítem {item_index + 1}: {e}")
+    except (WebDriverException, OSError, ValueError, KeyError) as error:
+        reason = getattr(error, "msg", None) or str(error)
+        logger(f"    [ERROR] No se guardó la captura del ítem {item_index + 1}: {reason}")
         return False
+    finally:
+        if stage is not None:
+            try:
+                driver.execute_script("arguments[0].remove();", stage)
+            except WebDriverException as error:
+                logger(f"    [WARN] No se pudo retirar el área temporal de captura: {error.msg}")

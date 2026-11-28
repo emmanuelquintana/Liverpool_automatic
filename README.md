@@ -54,6 +54,10 @@ pip install -r requirements.txt
     *   **3) Aceptar pedidos**: Realiza la acción en el portal y baja las guías.
     *   **4) Unir guías**: Genera el PDF consolidado de guías.
 
+Si Liverpool genera las guías horas después de aceptar los pedidos, usa **Solo descargar guías (sin aceptar)**. Carga la lista guardada con **Cargar JSON** si reiniciaste la aplicación, selecciona las fechas y pulsa el botón. Entra directamente a Documentos, descarga las etiquetas disponibles y une los PDFs de cada día; los reintentos tampoco buscan ni pulsan Aceptar.
+
+Con **más de 10 pedidos seleccionados**, ambos botones usan hasta **2 navegadores** y reparten los pedidos conforme cada uno queda libre. Con 10 o menos se conserva el proceso de un navegador. El segundo usa un perfil independiente (`LiverpoolAuto-worker-2`) y puede pedir inicio de sesión la primera vez. Si no queda listo, el navegador disponible continúa con la cola; si ninguno logra iniciar, la aplicación informa que quedaron pedidos sin procesar. Cada navegador descarga en su propia carpeta dentro de `.parallel-downloads`, conserva los archivos pendientes y reintenta solo sus pedidos. Los PDFs finales se unen una vez que ambos terminaron, en el orden original; **Detener** impide tomar nuevos pedidos y hacer reintentos.
+
 ## Estructura del Proyecto
 
 *   `main.py`: Punto de entrada de la aplicación.

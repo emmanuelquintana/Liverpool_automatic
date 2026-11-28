@@ -1,148 +1,82 @@
-// item_capture_rect.js
-// Este script se ejecuta al nivel superior y usa `arguments[0]`
-// que es como Selenium pasa los parámetros a execute_script(...).
+const itemNameSelector = '[class*="_OrderItem_item_name__"]';
+const itemRowSelector = '[class*="_OrderItem_item_container__"]';
 
-function getItemRoots() {
-  const roots = Array.from(
-    document.querySelectorAll("div.MuiGrid-root.MuiGrid-container")
-  );
-  // Solo los que tienen nombre de ítem
-  return roots.filter(root =>
-    root.querySelector('div[class*="_OrderItem_item_name__"]')
-  );
+function itemNodeVisible(node) {
+  return node.getClientRects().length > 0 &&
+    getComputedStyle(node).visibility === 'visible' &&
+    !node.closest('[hidden], [inert], [aria-hidden="true"]');
 }
 
-function getRect(el) {
-  if (!el) return null;
-  const r = el.getBoundingClientRect();
-  return {
-    left: r.left,
-    top: r.top,
-    width: r.width,
-    height: r.height,
-  };
-}
-
-function findProductImage(root) {
-  const oldMedia = root.querySelector(".MuiCardMedia-root");
-  if (oldMedia) return oldMedia;
-
-  const images = Array.from(root.querySelectorAll("img[src]"));
-  return (
-    images.find(img => {
-      const src = img.getAttribute("src") || "";
-      return /liverpool\.com\.mx|\/xl\//i.test(src);
-    }) ||
-    images.find(img => img.getBoundingClientRect().width > 0 && img.getBoundingClientRect().height > 0) ||
-    null
+function itemNameNodes(scope = document) {
+  return [...scope.querySelectorAll(itemNameSelector)].filter(
+    node => itemNodeVisible(node) && node.textContent.trim()
   );
 }
 
-// index viene directamente de Selenium: driver.execute_script(..., item_index)
-const index = arguments[0];
-const itemRoots = getItemRoots();
+function itemParts(name, boundary = document.body) {
+  let fallback = null;
+  for (let root = name.parentElement; root && root !== boundary; root = root.parentElement) {
+    if (itemNameNodes(root).length !== 1) break;
+    if (!root.matches('.MuiGrid-container, [class*="_OrderItem_item__"], article, [role="listitem"]')) continue;
 
-const debugBase = {
-  ok: false,
-  index: index,
-  rootCount: itemRoots.length,
-};
+    const heading = [...root.querySelectorAll(
+      '[class*="_OrderItem_item_title__"], h2, h3, h4, h5, h6, [role="heading"]'
+    )].find(node => itemNodeVisible(node) && /^detalle\s+del\s+producto\s*:?$/i.test(node.textContent.trim()));
+    if (!heading) continue;
 
-if (!itemRoots.length) {
-  return {
-    ...debugBase,
-    error: "no_item_roots",
-    message:
-      'No se encontraron div.MuiGrid-root.MuiGrid-container con _OrderItem_item_name__',
-  };
-}
+    let detail = heading.parentElement;
+    while (detail !== root && !detail.querySelector(itemRowSelector)) detail = detail.parentElement;
+    if (detail === root || ![...detail.querySelectorAll(itemRowSelector)].some(itemNodeVisible)) continue;
 
-if (typeof index !== "number" || index < 0 || index >= itemRoots.length) {
-  return {
-    ...debugBase,
-    error: "index_out_of_range",
-    message: "El índice solicitado no existe en itemRoots",
-  };
-}
-
-const root = itemRoots[index];
-
-// Imagen y título del producto
-const imgEl = findProductImage(root);
-const titleEl = root.querySelector('div[class*="_OrderItem_item_name__"]');
-
-// Todas las secciones tipo título dentro del ítem
-const sectionTitleEls = Array.from(
-  root.querySelectorAll('div[class*="_OrderItem_item_title__"]')
-);
-const sectionTitlesText = sectionTitleEls.map(el => el.textContent.trim());
-
-// Buscamos específicamente "Detalle del producto"
-const detailTitleEl = sectionTitleEls.find(el =>
-  el.textContent.trim().toLowerCase().includes("detalle del producto")
-);
-
-// Tratamos de encontrar el contenedor de detalle
-let detailContainer = null;
-if (detailTitleEl) {
-  let node = detailTitleEl.parentElement;
-  while (node && node !== root) {
-    if (node.querySelector('div[class*="_OrderItem_item_container__"]')) {
-      detailContainer = node;
-      break;
-    }
-    node = node.parentElement;
+    const photos = [...root.querySelectorAll('img')].filter(itemNodeVisible);
+    const image = photos.find(img => img.closest('.MuiCardMedia-root') ||
+      /liverpool\.com\.mx|\/xl\//i.test(img.currentSrc || img.getAttribute('src') || '')) ||
+      photos[0];
+    if (image) return { root, detail, image };
+    fallback ??= { root, detail, image };
   }
+  return fallback;
 }
 
-const rects = [];
+function stageItemCapture(index, expectedTitle) {
+  const name = itemNameNodes()[index];
+  if (!name || (expectedTitle && name.textContent.trim() !== expectedTitle)) return null;
 
-// Agregamos rects válidos (imagen, título, contenedor de detalle, filas internas)
-if (imgEl) rects.push(getRect(imgEl));
-if (titleEl) rects.push(getRect(titleEl));
-if (detailContainer) {
-  rects.push(getRect(detailContainer));
-  const rows = Array.from(
-    detailContainer.querySelectorAll(
-      'div[class*="_OrderItem_item_container__"]'
-    )
-  );
-  rows.forEach(row => rects.push(getRect(row)));
+  const parts = itemParts(name);
+  if (!parts?.image) return null;
+  const { root, image } = parts;
+  image.loading = 'eager';
+  if (!image.complete || !image.naturalWidth) return null;
+
+  const stage = document.createElement('div');
+  stage.style.cssText = 'position:absolute;top:0;left:0;z-index:2147483647;background:#fff;' +
+    'padding:16px;overflow:visible;pointer-events:none;box-sizing:content-box;';
+  const clone = root.cloneNode(true);
+  clone.style.setProperty('width', root.getBoundingClientRect().width + 'px', 'important');
+  clone.style.setProperty('box-sizing', 'border-box', 'important');
+  clone.style.setProperty('margin', '0', 'important');
+  stage.append(clone);
+  document.body.append(stage);
+  return stage;
 }
 
-// Filtramos rects no válidos
-const validRects = rects.filter(
-  r => r && r.width > 0 && r.height > 0
-);
+function measureItemCapture(stage) {
+  const [name] = itemNameNodes(stage);
+  const parts = name && itemParts(name, stage);
+  if (!parts?.image?.complete || !parts.image.naturalWidth || document.fonts.status === 'loading') return null;
 
-if (!validRects.length) {
-  return {
-    ...debugBase,
-    error: "no_valid_rects",
-    message: "No se pudieron calcular rectángulos válidos",
-    hasImg: !!imgEl,
-    hasTitle: !!titleEl,
-    hasDetailTitle: !!detailTitleEl,
-    sectionTitlesText,
-  };
+  const rows = [...parts.detail.querySelectorAll(itemRowSelector)].filter(itemNodeVisible);
+  const rects = [name, parts.image, parts.detail, ...rows].map(node => node.getBoundingClientRect());
+  if (rects.some(rect => rect.width <= 0 || rect.height <= 0)) return null;
+
+  const padding = 8;
+  const left = Math.floor(Math.min(...rects.map(rect => rect.left)) + window.scrollX - padding);
+  const top = Math.floor(Math.min(...rects.map(rect => rect.top)) + window.scrollY - padding);
+  const right = Math.ceil(Math.max(...rects.map(rect => rect.right)) + window.scrollX + padding);
+  const bottom = Math.ceil(Math.max(...rects.map(rect => rect.bottom)) + window.scrollY + padding);
+  const bounds = stage.getBoundingClientRect();
+  if (left < Math.floor(bounds.left + window.scrollX) || top < Math.floor(bounds.top + window.scrollY) ||
+      right > Math.ceil(bounds.right + window.scrollX) || bottom > Math.ceil(bounds.bottom + window.scrollY)) return null;
+
+  return { clip: { x: left, y: top, width: right - left, height: bottom - top, scale: 1 }, dpr: window.devicePixelRatio };
 }
-
-const padding = 8;
-const left = Math.min(...validRects.map(r => r.left)) - padding;
-const top = Math.min(...validRects.map(r => r.top)) - padding;
-const right = Math.max(...validRects.map(r => r.left + r.width)) + padding;
-const bottom = Math.max(...validRects.map(r => r.top + r.height)) + padding;
-
-return {
-  ok: true,
-  index,
-  rootCount: itemRoots.length,
-  hasImg: !!imgEl,
-  hasTitle: !!titleEl,
-  hasDetailTitle: !!detailTitleEl,
-  sectionTitlesText,
-  left,
-  top,
-  width: right - left,
-  height: bottom - top,
-};

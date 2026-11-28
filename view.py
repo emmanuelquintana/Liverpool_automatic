@@ -245,7 +245,7 @@ class MainScreen(ctk.CTkFrame):
         self.center_frame.grid_rowconfigure(0, weight=1)
 
         # ── Columna izquierda: Acciones ──────────────────────────────────
-        self.actions_frame = ctk.CTkFrame(self.center_frame, corner_radius=10)
+        self.actions_frame = ctk.CTkScrollableFrame(self.center_frame, corner_radius=10)
         self.actions_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         self.actions_frame.grid_columnconfigure(0, weight=1)
 
@@ -268,6 +268,11 @@ class MainScreen(ctk.CTkFrame):
             command=self.on_accept_click, fg_color="#e67e22", hover_color="#d35400", **btn_params)
         self.btn_accept.pack(fill="x", padx=20, pady=5)
 
+        self.btn_download = ctk.CTkButton(
+            self.actions_frame, text="Solo descargar guías (sin aceptar)",
+            command=self.on_download_click, **btn_params)
+        self.btn_download.pack(fill="x", padx=20, pady=5)
+
         self.btn_auto_2_3 = ctk.CTkButton(
             self.actions_frame, text="2+3) Auto Procesar y Aceptar",
             command=self.on_auto_process_accept_click, fg_color="#D35400", hover_color="#A04000", **btn_params)
@@ -287,6 +292,15 @@ class MainScreen(ctk.CTkFrame):
             self.actions_frame, text="📦 Revisar Guías Faltantes",
             command=self.on_check_missing_click, fg_color="#16a085", hover_color="#117864", **btn_params)
         self.btn_missing_guides.pack(fill="x", padx=20, pady=5)
+
+        self.btn_manifest = ctk.CTkButton(
+            self.actions_frame, text="Generar manifiesto PDF + Excel",
+            command=self.on_manifest_click, **btn_params)
+        self.btn_manifest.pack(fill="x", padx=20, pady=5)
+        self.btn_manifest_upload = ctk.CTkButton(
+            self.actions_frame, text="Subir manifiesto al portal",
+            command=self.on_manifest_upload_click, **btn_params)
+        self.btn_manifest_upload.pack(fill="x", padx=20, pady=5)
 
         # ── Progreso + Cancelar ──────────────────────────────────────────
         prog_outer = ctk.CTkFrame(self.actions_frame, fg_color="transparent")
@@ -322,9 +336,10 @@ class MainScreen(ctk.CTkFrame):
         self.btn_process_old.pack(fill="x", padx=20, pady=(5, 15))
 
         self._action_buttons = [
-            self.btn_scan, self.btn_process, self.btn_accept,
+            self.btn_scan, self.btn_process, self.btn_accept, self.btn_download,
             self.btn_auto_2_3, self.btn_merge, self.btn_send_print, self.btn_missing_guides,
             self.btn_load_shipments_json, self.btn_sync_shipments, self.btn_upload_portal,
+            self.btn_manifest, self.btn_manifest_upload,
             self.btn_scan_old, self.btn_process_old,
         ]
 
@@ -590,6 +605,27 @@ class MainScreen(ctk.CTkFrame):
 
         self._run_action(_do, post_ui=_after)
 
+    def on_download_click(self):
+        selected_dates = self._get_selected_dates()
+        if not selected_dates:
+            show_warning(self, "Sin fechas", "Carga la lista de pedidos y selecciona al menos una fecha para descargar guías.")
+            return
+        self.controller.append_log(
+            f"=== Solo descargar guías (sin aceptar): {', '.join(selected_dates)} ===")
+
+        def _do():
+            self.vm.download_labels(selected_dates)
+
+        def _after():
+            self.controller.append_log("=== Descarga de guías finalizada; revisa el registro para ver faltantes ===")
+            show_info(
+                self, "Descarga finalizada",
+                "Se consultaron los documentos de los pedidos seleccionados.\n"
+                "Las guías disponibles y el PDF unido están en la carpeta de cada fecha.\n"
+                "Revisa el registro para ver guías faltantes o errores.")
+
+        self._run_action(_do, post_ui=_after)
+
     def on_auto_process_accept_click(self):
         selected_dates = self._get_selected_dates()
         if not selected_dates:
@@ -695,6 +731,50 @@ class MainScreen(ctk.CTkFrame):
 
         self._run_action(_do, post_ui=_after)
 
+    def on_manifest_click(self):
+        selected_dates = self._get_selected_dates()
+        if not selected_dates:
+            show_warning(self, "Sin fechas", "Carga los pedidos y selecciona las fechas del manifiesto.")
+            return
+        files = []
+
+        def generate():
+            files.extend(self.vm.export_manifests(selected_dates))
+
+        def done():
+            show_success(self, "Manifiesto generado", "Se conservaron las marcas existentes.\n\n" + "\n".join(files))
+
+        self._run_action(generate, post_ui=done)
+
+    def on_manifest_upload_click(self):
+        path = filedialog.askopenfilename(title="Selecciona el manifiesto revisado", filetypes=[("Manifiesto Excel", "*.xlsx")], initialdir=str(self.controller.config_obj.base_dir))
+        if not path:
+            return
+        from shipping_manifest import read_manifest
+        try:
+            manifest = read_manifest(path)
+        except Exception as error:
+            show_error(self, "Revisa el manifiesto", str(error))
+            return
+        sent = sum(row["sent"] for row in manifest["rows"])
+        message = (f"Archivo: {Path(path).name}\nEnviadas: {sent}\nNo enviadas: {len(manifest['rows'])-sent}\n"
+                   f"Pendientes sin modificar: {manifest['pending']}\n\n"
+                   "Se registrarán las fechas declaradas por almacén. El rastreo de la paquetería se conserva.\n¿Subir al portal?")
+        if not show_confirm(self, "Confirmar manifiesto", message):
+            return
+        result = [None]
+
+        def upload():
+            result[0] = self.vm.upload_manifest(manifest["rows"])
+
+        def done():
+            response = result[0]
+            message = f"Guías registradas: {response.get('updated', 0)}\nSin cambios: {response.get('unchanged', 0)}"
+            self.controller.append_log("[MANIFIESTO] " + message)
+            show_success(self, "Salidas registradas en el portal", message)
+
+        self._run_action(upload, post_ui=done)
+
     def on_load_shipments_json_click(self):
         if not os.path.exists(AUTO_SAVE_PATH):
             show_warning(self, "JSON no encontrado", f"No existe:\n{AUTO_SAVE_PATH}")
@@ -714,7 +794,7 @@ class MainScreen(ctk.CTkFrame):
         if not show_confirm(
             self, "Leer información de envío",
             f"Se abrirán {total} pedidos de {len(selected_dates)} fecha(s) para consultar la pestaña Envío.\n"
-            "No se aceptarán pedidos ni se descargarán archivos.\n\n¿Continuar?",
+            "Se generará el manifiesto PDF + Excel con las guías capturadas.\nNo se aceptarán pedidos.\n\n¿Continuar?",
         ):
             return
 
@@ -732,7 +812,8 @@ class MainScreen(ctk.CTkFrame):
                 f"Pedidos revisados: {result['orders']}\n"
                 f"Pedidos con guía: {result['orders_with_shipments']}\n"
                 f"Guías encontradas: {result['shipments']}\n"
-                f"Errores: {result['errors']}"
+                f"Pedidos sin lectura válida o con error: {result['errors']}\n\n"
+                "Manifiesto PDF y Excel guardado en la carpeta de cada fecha."
             )
             self.controller.append_log("=== Información de envío guardada en orders_auto_save.json ===")
             self.controller.after(0, lambda: show_success(self, "Envíos actualizados", message))
@@ -747,7 +828,7 @@ class MainScreen(ctk.CTkFrame):
         if not show_confirm(
             self,
             "Confirmar envío",
-            f"Se enviará un PDF de pedidos por fecha a Cecilia y Almacén U4U, y las guías unidas se copiarán a imprimir.\n\nFechas: {', '.join(selected_dates)}\n\n¿Continuar?",
+            f"Se enviará el PDF de pedidos y el manifiesto PDF de cada fecha a Cecilia y Almacén U4U. Las guías unidas se copiarán a imprimir.\n\nFechas: {', '.join(selected_dates)}\n\n¿Continuar?",
         ):
             return
 
@@ -764,6 +845,7 @@ class MainScreen(ctk.CTkFrame):
             recipients = ", ".join(result["recipients"])
             message = (
                 f"{result['sent']} correo(s) enviado(s) a {recipients}.\n"
+                f"{result['manifests_attached']} archivo(s) de manifiesto adjunto(s).\n"
                 f"{result['copied']} archivo(s) de guías copiado(s) a la carpeta imprimir."
             )
             self.controller.append_log("=== Envío y copia completados ===")

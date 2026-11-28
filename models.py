@@ -1,7 +1,12 @@
 # models.py
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
+
+
+def valid_tracking_number(value) -> bool:
+    return bool(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{4,119}", value) and re.search(r"\d", value))
 
 
 @dataclass

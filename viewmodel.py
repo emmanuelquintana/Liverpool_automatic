@@ -119,6 +119,15 @@ class LiverpoolViewModel:
         self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
         stats = self.get_batch_stats(selected_dates)
         self._record_history("accept_download", selected_dates, stats)
+        self.export_manifests(selected_dates)
+
+    def download_labels(self, selected_dates: List[str]):
+        if not self.days:
+            raise RuntimeError("Primero carga la lista de pedidos guardada o ejecuta el escaneo.")
+        self._reset_cancel()
+        self.service.accept_and_download_labels(self.days, selected_dates, accept_orders=False)
+        self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
+        self._record_history("download_labels", selected_dates)
 
     def upload_to_portal(self, selected_dates: List[str]) -> dict:
         if not self.days:
@@ -131,13 +140,34 @@ class LiverpoolViewModel:
         result = self.service.sync_shipments(self.days, selected_dates)
         self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
         self._record_history("sync_shipments", selected_dates, result)
+        self.export_manifests(selected_dates)
         return result
+
+    def export_manifests(self, selected_dates: List[str]):
+        from shipping_manifest import generate_manifest
+        if not selected_dates or not any(self.days.get(day) for day in selected_dates):
+            raise RuntimeError("Carga los pedidos y selecciona una fecha para generar el manifiesto")
+        files = []
+        for day in selected_dates:
+            batch = self.days.get(day)
+            if not batch:
+                continue
+            excel, pdf = generate_manifest(batch, self.config.base_dir / day)
+            files.extend([str(excel), str(pdf)])
+            self._log_proxy(f"[MANIFIESTO] Excel editable: {excel}")
+            self._log_proxy(f"[MANIFIESTO] PDF con casillas: {pdf}")
+        return files
+
+    def upload_manifest(self, rows):
+        from portal_client import upload_manifest_rows
+        return upload_manifest_rows(rows)
 
     def merge_labels(self, selected_dates):
         self.service.merge_labels_for_dates(self.days, selected_dates)
         self._record_history("merge_labels", selected_dates)
 
     def send_print_files_and_copy_guides(self, selected_dates: List[str]) -> dict:
+        self.export_manifests(selected_dates)
         result = self.service.send_print_files_and_copy_guides(selected_dates)
         self._record_history("send_print_files", selected_dates, result)
         return result

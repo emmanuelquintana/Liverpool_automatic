@@ -66,6 +66,7 @@ Thumbs.db
 # Local operational data
 orders_auto_save*.json
 history.json
+gmail.json
 
 # Portal web (repositorio independiente)
 /portal/

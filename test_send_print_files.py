@@ -1,4 +1,6 @@
 import unittest
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,7 +21,7 @@ class SendPrintFilesTest(unittest.TestCase):
         date = "2026-09-09"
         root = Path("C:/Liverpool/auto")
         home = Path("C:/Users/test")
-        with patch("email_delivery.runpy.run_path", return_value={"load_app_password": lambda _: "secret"}), patch(
+        with patch.object(Path, "read_text", return_value='{"app_password":"secret"}'), patch(
             "email_delivery.smtplib.SMTP_SSL", FakeSmtp
         ), patch("email_delivery.Path.home", return_value=home), patch.object(
             Path, "is_file", return_value=True
@@ -34,6 +36,19 @@ class SendPrintFilesTest(unittest.TestCase):
             ("cecilia.unipride@gmail.com", "almacenu4u@gmail.com"),
         )
         self.assertEqual(len(FakeSmtp.sent), 1)
+        message = BytesParser(policy=policy.default).parsebytes(FakeSmtp.sent[0][1])
+        attachment_names = {
+            part.get_filename()
+            for part in message.iter_attachments()
+        }
+        self.assertEqual(
+            attachment_names,
+            {
+                f"PEDIDOS_{date}_print.pdf",
+                f"MANIFIESTO_{date}.pdf",
+            },
+        )
+        self.assertEqual(result["manifests_attached"], 1)
         copy2.assert_called_once_with(
             root / date / f"GUIAS_{date}.pdf",
             home / "Desktop" / "guias-shein" / "imprimir" / f"GUIAS_{date}.pdf",
