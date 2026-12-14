@@ -7,6 +7,7 @@ from datetime import datetime
 import customtkinter as ctk
 from pathlib import Path
 
+from email_delivery import scan_print_email_folder
 from models import AppConfig
 from viewmodel import LiverpoolViewModel, AUTO_SAVE_PATH
 from dialogs import (
@@ -138,6 +139,8 @@ class MainScreen(ctk.CTkFrame):
         self.controller = controller
         self.vm = controller.vm
         self.selected_dates_vars = {}
+        self.folder_dates_vars = {}
+        self.folder_email_days = None
         self._action_buttons: list = []
         self._build_ui()
 
@@ -159,10 +162,11 @@ class MainScreen(ctk.CTkFrame):
             self.header_frame, textvariable=self.base_dir_var, height=34
         ).grid(row=0, column=1, sticky="ew", padx=8)
 
-        ctk.CTkButton(
+        self.btn_choose_base_dir = ctk.CTkButton(
             self.header_frame, text="Elegir...", command=self.choose_base_dir,
             width=85, height=34,
-        ).grid(row=0, column=2, padx=4)
+        )
+        self.btn_choose_base_dir.grid(row=0, column=2, padx=4)
 
         ctk.CTkButton(
             self.header_frame, text="📁", command=self._open_in_explorer,
@@ -288,6 +292,11 @@ class MainScreen(ctk.CTkFrame):
             command=self.on_send_print_click, fg_color="#166534", hover_color="#14532d", **btn_params)
         self.btn_send_print.pack(fill="x", padx=20, pady=5)
 
+        self.btn_scan_email_folder = ctk.CTkButton(
+            self.actions_frame, text="✉ Escanear carpeta de PDF para correo",
+            command=self.on_scan_email_folder_click, fg_color="#166534", hover_color="#14532d", **btn_params)
+        self.btn_scan_email_folder.pack(fill="x", padx=20, pady=5)
+
         self.btn_missing_guides = ctk.CTkButton(
             self.actions_frame, text="📦 Revisar Guías Faltantes",
             command=self.on_check_missing_click, fg_color="#16a085", hover_color="#117864", **btn_params)
@@ -337,11 +346,17 @@ class MainScreen(ctk.CTkFrame):
 
         self._action_buttons = [
             self.btn_scan, self.btn_process, self.btn_accept, self.btn_download,
-            self.btn_auto_2_3, self.btn_merge, self.btn_send_print, self.btn_missing_guides,
+            self.btn_auto_2_3, self.btn_merge, self.btn_send_print, self.btn_scan_email_folder,
+            self.btn_missing_guides,
             self.btn_load_shipments_json, self.btn_sync_shipments, self.btn_upload_portal,
-            self.btn_manifest, self.btn_manifest_upload,
+            self.btn_manifest, self.btn_manifest_upload, self.btn_choose_base_dir,
             self.btn_scan_old, self.btn_process_old,
         ]
+        self._order_date_buttons = (
+            self.btn_process, self.btn_accept, self.btn_download, self.btn_auto_2_3,
+            self.btn_merge, self.btn_send_print, self.btn_sync_shipments,
+            self.btn_upload_portal, self.btn_manifest, self.btn_process_old,
+        )
 
         # ── Columna derecha: Fechas ──────────────────────────────────────
         self.dates_container = ctk.CTkFrame(self.center_frame, corner_radius=10)
@@ -369,6 +384,19 @@ class MainScreen(ctk.CTkFrame):
         self.dates_scroll_frame = ctk.CTkScrollableFrame(
             self.dates_container, label_text="Selecciona fechas")
         self.dates_scroll_frame.grid(row=2, column=0, sticky="nsew", padx=15, pady=(0, 15))
+
+        self.folder_dates_actions = ctk.CTkFrame(self.dates_container, fg_color="transparent")
+        self.folder_dates_actions.grid(row=3, column=0, sticky="ew", padx=15, pady=(0, 15))
+        self.btn_back_to_order_dates = ctk.CTkButton(
+            self.folder_dates_actions, text="Volver a pedidos", command=self.show_order_dates,
+        )
+        self.btn_back_to_order_dates.pack(side="left")
+        self.btn_send_folder_emails = ctk.CTkButton(
+            self.folder_dates_actions, text="Enviar correos", command=self.on_send_folder_emails_click,
+            fg_color="#166534", hover_color="#14532d",
+        )
+        self.btn_send_folder_emails.pack(side="right")
+        self.folder_dates_actions.grid_remove()
 
         # ── Log ──────────────────────────────────────────────────────────
         self.log_frame = ctk.CTkFrame(self, corner_radius=10)
@@ -405,6 +433,11 @@ class MainScreen(ctk.CTkFrame):
         state = "normal" if enabled else "disabled"
         for btn in self._action_buttons:
             btn.configure(state=state)
+        if enabled and self.folder_email_days is not None:
+            for btn in self._order_date_buttons:
+                btn.configure(state="disabled")
+        self.btn_back_to_order_dates.configure(state=state)
+        self.btn_send_folder_emails.configure(state=state if self.folder_dates_vars else "disabled")
 
     def _run_action(self, action_fn, *args, post_ui=None):
         self._set_buttons_enabled(False)
@@ -455,11 +488,13 @@ class MainScreen(ctk.CTkFrame):
         os.startfile(base)
 
     def _select_all_dates(self):
-        for var in self.selected_dates_vars.values():
+        variables = self.folder_dates_vars if self.folder_email_days is not None else self.selected_dates_vars
+        for var in variables.values():
             var.set(True)
 
     def _deselect_all_dates(self):
-        for var in self.selected_dates_vars.values():
+        variables = self.folder_dates_vars if self.folder_email_days is not None else self.selected_dates_vars
+        for var in variables.values():
             var.set(False)
 
     def _clear_log(self):
@@ -486,6 +521,13 @@ class MainScreen(ctk.CTkFrame):
     def _get_selected_dates(self) -> list:
         return [d for d, var in self.selected_dates_vars.items() if var.get()]
 
+    def show_order_dates(self):
+        selected = self._get_selected_dates()
+        self.refresh_dates_checkboxes()
+        for day in selected:
+            if day in self.selected_dates_vars:
+                self.selected_dates_vars[day].set(True)
+
     def choose_base_dir(self):
         folder = filedialog.askdirectory(
             title="Selecciona carpeta base",
@@ -495,13 +537,22 @@ class MainScreen(ctk.CTkFrame):
             self.base_dir_var.set(folder)
             self.controller.config_obj.base_dir = Path(folder)
             save_settings({"base_dir": folder})
-            show_info(self, "Carpeta actualizada", f"Carpeta base cambiada a:\n{folder}")
+            if self.folder_email_days is not None:
+                self.show_folder_dates({})
+                self.on_scan_email_folder_click()
+            else:
+                show_info(self, "Carpeta actualizada", f"Carpeta base cambiada a:\n{folder}")
 
     def append_log_screen(self, msg: str):
         self.log_text.insert(tk.END, msg + "\n")
         self.log_text.see(tk.END)
 
     def refresh_dates_checkboxes(self):
+        self.folder_email_days = None
+        self.folder_dates_vars.clear()
+        self.folder_dates_actions.grid_remove()
+        self.dates_scroll_frame.configure(label_text="Selecciona fechas")
+        self._set_buttons_enabled(True)
         for widget in self.dates_scroll_frame.winfo_children():
             widget.destroy()
         self.selected_dates_vars.clear()
@@ -524,14 +575,39 @@ class MainScreen(ctk.CTkFrame):
             return
 
         for fecha, count in dates_summary:
-            var = ctk.BooleanVar(value=False)
-            cb = ctk.CTkCheckBox(
-                self.dates_scroll_frame,
-                text=f"{fecha}  →  {count} pedidos",
-                variable=var,
-            )
-            cb.pack(anchor="w", pady=5)
-            self.selected_dates_vars[fecha] = var
+            self.selected_dates_vars[fecha] = self._add_date_checkbox(f"{fecha}  →  {count} pedidos")
+
+    def _add_date_checkbox(self, text, enabled=True):
+        var = ctk.BooleanVar(master=self, value=False)
+        ctk.CTkCheckBox(
+            self.dates_scroll_frame, text=text, variable=var,
+            state="normal" if enabled else "disabled",
+        ).pack(anchor="w", pady=5)
+        return var
+
+    def show_folder_dates(self, days):
+        self.folder_email_days = days
+        self.folder_dates_vars.clear()
+        for widget in self.dates_scroll_frame.winfo_children():
+            widget.destroy()
+        self.lbl_dates_title.configure(text="Fechas con PDF guardados")
+        self.dates_scroll_frame.configure(label_text="Selecciona los días para enviar por correo")
+        if not days:
+            ctk.CTkLabel(
+                self.dates_scroll_frame, text="No se encontraron PDF de pedidos ni manifiestos.",
+                text_color="gray", wraplength=310, justify="left",
+            ).pack(anchor="w", pady=5)
+        for day, files in days.items():
+            if files.problem:
+                self._add_date_checkbox(day, enabled=False)
+                ctk.CTkLabel(
+                    self.dates_scroll_frame, text=files.problem, text_color="gray",
+                    wraplength=310, justify="left",
+                ).pack(anchor="w", padx=(26, 0))
+            else:
+                self.folder_dates_vars[day] = self._add_date_checkbox(f"{day}  →  Pedidos + manifiesto")
+        self.folder_dates_actions.grid()
+        self._set_buttons_enabled(True)
 
     # ------------------------------------------------------------------
     # Handlers de botones
@@ -828,7 +904,10 @@ class MainScreen(ctk.CTkFrame):
         if not show_confirm(
             self,
             "Confirmar envío",
-            f"Se enviará el PDF de pedidos y el manifiesto PDF de cada fecha a Cecilia y Almacén U4U. Las guías unidas se copiarán a imprimir.\n\nFechas: {', '.join(selected_dates)}\n\n¿Continuar?",
+            "Cecilia y Almacén U4U recibirán el PDF de pedidos y el manifiesto de cada fecha. "
+            "Si rebasan el límite juntos, se enviarán por separado. Si un PDF rebasa el límite por sí solo, "
+            "el programa intentará comprimir su copia para el correo. Las guías unidas se copiarán a imprimir.\n\n"
+            f"Fechas: {', '.join(selected_dates)}\n\n¿Continuar?",
         ):
             return
 
@@ -852,6 +931,56 @@ class MainScreen(ctk.CTkFrame):
             self.controller.after(0, lambda: show_success(self, "Proceso completado", message))
 
         self._run_action(_do, post_ui=_after)
+
+    def on_scan_email_folder_click(self):
+        folder = self.controller.config_obj.base_dir
+        inventory = [None]
+        self._set_buttons_enabled(False)
+        self.progress_label.configure(text="Buscando PDF en la carpeta…", text_color="gray")
+
+        def scan():
+            inventory[0] = scan_print_email_folder(folder)
+
+        def show_dates():
+            if inventory[0] is None:
+                self._set_buttons_enabled(True)
+                self.progress_label.configure(text="Error al leer la carpeta", text_color="#e74c3c")
+                return
+            self.show_folder_dates(inventory[0])
+            self.progress_label.configure(text="Listo", text_color="gray")
+            self.controller.append_log(f"[PDF] Se encontraron {len(inventory[0])} fecha(s) en {folder}.")
+
+        self.controller.run_in_thread(scan, on_finish=show_dates)
+
+    def on_send_folder_emails_click(self):
+        days = self.folder_email_days
+        selected_dates = [day for day, var in self.folder_dates_vars.items() if var.get()]
+        if not selected_dates:
+            show_warning(self, "Sin fechas", "Marca al menos un día con PDF de pedidos y manifiesto.")
+            return
+        if not show_confirm(
+            self, "Confirmar envío",
+            "Cecilia y Almacén U4U recibirán el PDF de pedidos y el manifiesto de cada día marcado. "
+            "Si rebasan el límite juntos, se enviarán por separado. Si un PDF rebasa el límite por sí solo, "
+            "el programa intentará comprimir su copia para el correo.\n\n"
+            + ", ".join(selected_dates),
+        ):
+            return
+
+        result_holder = [None]
+        self.controller.append_log(f"=== Envío desde carpeta para {', '.join(selected_dates)} ===")
+
+        def send():
+            result_holder[0] = self.vm.send_print_files_from_folder(days, selected_dates)
+
+        def done():
+            result = result_holder[0]
+            recipients = ", ".join(result["recipients"])
+            message = f"{result['sent']} correo(s) enviado(s) a {recipients}."
+            self.controller.append_log(message)
+            show_success(self, "Envío completado", message)
+
+        self._run_action(send, post_ui=done)
 
     def on_merge_click(self):
         selected_dates = self._get_selected_dates()

@@ -58,6 +58,16 @@ Si Liverpool genera las guías horas después de aceptar los pedidos, usa **Solo
 
 Con **más de 10 pedidos seleccionados**, ambos botones usan hasta **2 navegadores** y reparten los pedidos conforme cada uno queda libre. Con 10 o menos se conserva el proceso de un navegador. El segundo usa un perfil independiente (`LiverpoolAuto-worker-2`) y puede pedir inicio de sesión la primera vez. Si no queda listo, el navegador disponible continúa con la cola; si ninguno logra iniciar, la aplicación informa que quedaron pedidos sin procesar. Cada navegador descarga en su propia carpeta dentro de `.parallel-downloads`, conserva los archivos pendientes y reintenta solo sus pedidos. Los PDFs finales se unen una vez que ambos terminaron, en el orden original; **Detener** impide tomar nuevos pedidos y hacer reintentos.
 
+### Subir al portal Goldval desde Mac
+
+**Subir portal** y **Subir manifiesto al portal** usan el token de carga del portal de seguimiento de Goldval. En **Acceso a Llaveros**, selecciona **Inicio de sesión** y crea o actualiza el ítem de contraseña `KodauraPortalToken`. Usa tu cuenta de Mac en **Nombre de cuenta** y el token de carga vigente de Goldval en **Contraseña**. Abre de nuevo el programa y permite el acceso al ítem si macOS lo solicita.
+
+Si aparece **401**, revisa la fuente de credenciales que indica el mensaje. `KODAURA_PORTAL_TOKEN`, cuando está definida, tiene prioridad sobre el Llavero. Actualiza o elimina esa variable si conserva el token anterior. Si `KODAURA_PORTAL_URL` todavía apunta a InsForge, elimina la variable del entorno desde el que arrancas el programa para usar el portal actual.
+
+Para preparar una credencial independiente para Mac, ejecuta `python3 portal_client.py --create-mac-token` en Terminal desde la carpeta del proyecto. El comando guarda el token en el ítem `KodauraPortalMacToken` del Llavero y muestra su huella SHA-256. Con el token de Mac configurado, el programa lo elige antes que el ítem anterior `KodauraPortalToken`. Vercel usa la huella como `MAC_PORTAL_TOKEN_SHA256` en el despliegue con soporte para el token de Mac.
+
+Después del despliegue, `python3 portal_client.py --check-mac-token` verifica la credencial efectiva del programa sin modificar pedidos ni manifiestos.
+
 ## Estructura del Proyecto
 
 *   `main.py`: Punto de entrada de la aplicación.

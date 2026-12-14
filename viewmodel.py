@@ -3,6 +3,7 @@ import threading
 from pathlib import Path
 from typing import Dict, List, Callable, Optional
 
+from email_delivery import send_print_emails_from_folder
 from models import AppConfig, DayBatch
 from services import LiverpoolService
 
@@ -169,6 +170,11 @@ class LiverpoolViewModel:
     def send_print_files_and_copy_guides(self, selected_dates: List[str]) -> dict:
         self.export_manifests(selected_dates)
         result = self.service.send_print_files_and_copy_guides(selected_dates)
+        self._record_history("send_print_files", selected_dates, result)
+        return result
+
+    def send_print_files_from_folder(self, days, selected_dates: List[str]) -> dict:
+        result = send_print_emails_from_folder(days, selected_dates, self.service.log)
         self._record_history("send_print_files", selected_dates, result)
         return result
 

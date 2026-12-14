@@ -318,6 +318,7 @@ _EVENT_LABELS = {
     "accept_download": "Fase 2 - Aceptar/Descargar",
     "download_labels": "Solo descargar guías",
     "merge_labels": "Unir PDFs",
+    "send_print_files": "Envío de pedidos por correo",
     "process_old": "Antiguos",
     "reprocess": "Reproceso",
     "check_missing_guides": "Guías Faltantes",
