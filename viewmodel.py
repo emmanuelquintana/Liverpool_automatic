@@ -199,7 +199,6 @@ class LiverpoolViewModel:
         self._ensure_lot()
         self.service.merge_labels_for_dates(self.days, selected_dates)
         self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
-        self.validate_integrity(selected_dates, "guides")
         self._record_history("merge_labels", selected_dates)
 
     def send_print_files_and_copy_guides(self, selected_dates: List[str], *, validate=True) -> dict:

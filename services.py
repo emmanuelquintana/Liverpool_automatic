@@ -1153,10 +1153,8 @@ class LiverpoolService:
             day_dir = self.config.base_dir / date
             self.log(f"\n=== Fase 3: Unir guías para el día {date} ===")
             
-            # Reintentar guías faltantes antes de unir
-            # Nota: Esto abrirá navegador si hay faltantes
-            self._retry_missing_guides(batch, day_dir, driver=None, accept_orders=False)
-            
+            # El botón 4 solo escanea la carpeta; los reintentos se hacen
+            # desde el flujo de procesamiento, no durante la unión.
             self._merge_labels_for_day(batch, day_dir, phase_label="F3")
 
     def send_print_files_and_copy_guides(self, selected_dates: List[str]) -> dict:
@@ -1641,14 +1639,21 @@ class LiverpoolService:
         merger = PdfMerger()
         added_any = False
         missing_orders: List[str] = []
+        invalid_orders: List[str] = []
+        used_files = set()
+        guide_files = {
+            path.stem: path for path in guides_dir.glob("*.pdf")
+            if not path.name.startswith("GUIAS_")
+        }
 
         # Recorremos todos los pedidos del día
         for order in batch.orders:
-            pdf_path = guides_dir / f"{order.order_id}.pdf"
-            if pdf_pages(pdf_path) > 0:
+            pdf_path = guide_files.get(order.order_id)
+            if pdf_path and pdf_pages(pdf_path) > 0:
                 try:
                     merger.append(str(pdf_path))
                     added_any = True
+                    used_files.add(pdf_path)
                     self.log(
                         f"  [INFO {phase_label}] Añadiendo guía al PDF unificado: {pdf_path.name}"
                     )
@@ -1658,7 +1663,14 @@ class LiverpoolService:
                         f"  [WARN {phase_label}] No se pudo añadir {pdf_path.name} al unificado: {e}"
                     )
             else:
-                missing_orders.append(order.order_id)
+                (invalid_orders if pdf_path else missing_orders).append(order.order_id)
+
+        extra_files = sorted(path.name for path in guide_files.values() if path not in used_files)
+        self.log(
+            f"  [INFO {phase_label}] Carpeta {guides_dir}: JSON={len(batch.orders)}, "
+            f"válidas={len(used_files)}, faltantes={len(missing_orders)}, "
+            f"inválidas={len(invalid_orders)}, extras={len(extra_files)}."
+        )
 
         if not added_any:
             self.log(
@@ -1678,7 +1690,8 @@ class LiverpoolService:
             merger.close()
 
         # Excel con guías faltantes (en lugar de TXT)
-        if missing_orders:
+        report_orders = missing_orders + invalid_orders
+        if report_orders:
             missing_path = day_dir / f"GUIAS_FALTANTES_{batch.date}.xlsx"
             try:
                 wb_missing = Workbook()
@@ -1690,7 +1703,7 @@ class LiverpoolService:
                 ws_missing.column_dimensions["A"].width = 20
                 ws_missing.column_dimensions["B"].width = 80
 
-                for oid in missing_orders:
+                for oid in report_orders:
                     # Buscar el objeto order para obtener la URL
                     # (aunque es un poco ineficiente buscarlo de nuevo, es seguro)
                     found_order = next((o for o in batch.orders if o.order_id == oid), None)
@@ -1715,6 +1728,13 @@ class LiverpoolService:
         else:
             (day_dir / f"GUIAS_FALTANTES_{batch.date}.xlsx").unlink(missing_ok=True)
             self.log(f"  [INFO {phase_label}] No hay pedidos sin PDF de guía en este día.")
+
+        if extra_files:
+            self.log(
+                f"  [WARN {phase_label}] PDFs en carpeta que no aparecen en JSON: "
+                + ", ".join(extra_files[:20])
+                + (" …" if len(extra_files) > 20 else "")
+            )
 
     def _accept_and_download_for_order(
         self,

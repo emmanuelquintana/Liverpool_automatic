@@ -288,7 +288,7 @@ class MainScreen(ctk.CTkFrame):
         self.btn_auto_2_3.pack(fill="x", padx=20, pady=5)
 
         self.btn_merge = ctk.CTkButton(
-            self.actions_frame, text="4) Unir Guías PDF",
+            self.actions_frame, text="4) Escanear carpeta y unir guías",
             command=self.on_merge_click, fg_color="#9b59b6", hover_color="#8e44ad", **btn_params)
         self.btn_merge.pack(fill="x", padx=20, pady=5)
 
