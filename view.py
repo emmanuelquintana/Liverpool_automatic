@@ -9,7 +9,7 @@ from pathlib import Path
 
 from email_delivery import scan_print_email_folder
 from models import AppConfig
-from viewmodel import LiverpoolViewModel, AUTO_SAVE_PATH
+from viewmodel import LiverpoolViewModel, AUTO_SAVE_PATH, _AUTO_SAVE_BACKUP
 from dialogs import (
     show_info, show_success, show_warning, show_error, show_confirm,
     show_settings, show_history, show_model_catalog,
@@ -76,7 +76,12 @@ class LiverpoolApp(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def show_frame(self, page_name):
-        self.frames[page_name].tkraise()
+        frame = self.frames[page_name]
+        if page_name == "MainScreen":
+            frame.refresh_dates_checkboxes()
+        elif page_name == "ReprocessScreen":
+            frame._refresh_dates()
+        frame.tkraise()
 
     def append_log(self, msg: str):
         stamped = f"{_timestamp()} {msg}"
@@ -310,6 +315,10 @@ class MainScreen(ctk.CTkFrame):
             self.actions_frame, text="Subir manifiesto al portal",
             command=self.on_manifest_upload_click, **btn_params)
         self.btn_manifest_upload.pack(fill="x", padx=20, pady=5)
+        self.btn_integrity = ctk.CTkButton(
+            self.actions_frame, text="Validar integridad de pedidos",
+            command=self.on_integrity_click, **btn_params)
+        self.btn_integrity.pack(fill="x", padx=20, pady=5)
 
         # ── Progreso + Cancelar ──────────────────────────────────────────
         prog_outer = ctk.CTkFrame(self.actions_frame, fg_color="transparent")
@@ -350,6 +359,7 @@ class MainScreen(ctk.CTkFrame):
             self.btn_missing_guides,
             self.btn_load_shipments_json, self.btn_sync_shipments, self.btn_upload_portal,
             self.btn_manifest, self.btn_manifest_upload, self.btn_choose_base_dir,
+            self.btn_integrity,
             self.btn_scan_old, self.btn_process_old,
         ]
         self._order_date_buttons = (
@@ -380,6 +390,11 @@ class MainScreen(ctk.CTkFrame):
                       width=80, height=26, font=("Roboto", 11),
                       fg_color="#555", hover_color="#666", corner_radius=6
                       ).pack(side="left")
+
+        self.btn_restore_dates = ctk.CTkButton(sel_row, text="Recuperar lista anterior",
+                                               command=self.on_restore_dates, width=130)
+        self.btn_restore_dates.pack(side="left", padx=(6, 0))
+        self._action_buttons.append(self.btn_restore_dates)
 
         self.dates_scroll_frame = ctk.CTkScrollableFrame(
             self.dates_container, label_text="Selecciona fechas")
@@ -548,6 +563,7 @@ class MainScreen(ctk.CTkFrame):
         self.log_text.see(tk.END)
 
     def refresh_dates_checkboxes(self):
+        previous = {date: var.get() for date, var in self.selected_dates_vars.items()}
         self.folder_email_days = None
         self.folder_dates_vars.clear()
         self.folder_dates_actions.grid_remove()
@@ -570,15 +586,18 @@ class MainScreen(ctk.CTkFrame):
 
         if not dates_summary:
             ctk.CTkLabel(self.dates_scroll_frame,
-                         text="(No hay fechas con pendientes)", text_color="gray",
+                         text="Sin pedidos cargados. Escanea o recupera la lista anterior.", text_color="gray", wraplength=320,
                          ).pack(anchor="w", pady=5)
             return
 
         for fecha, count in dates_summary:
-            self.selected_dates_vars[fecha] = self._add_date_checkbox(f"{fecha}  →  {count} pedidos")
+            var = ctk.BooleanVar(master=self, value=previous.get(fecha, False))
+            self.selected_dates_vars[fecha] = self._add_date_checkbox(
+                f"{fecha}  →  {count} pedidos", variable=var
+            )
 
-    def _add_date_checkbox(self, text, enabled=True):
-        var = ctk.BooleanVar(master=self, value=False)
+    def _add_date_checkbox(self, text, enabled=True, variable=None):
+        var = variable or ctk.BooleanVar(master=self, value=False)
         ctk.CTkCheckBox(
             self.dates_scroll_frame, text=text, variable=var,
             state="normal" if enabled else "disabled",
@@ -620,7 +639,7 @@ class MainScreen(ctk.CTkFrame):
             self.vm.scan_orders()
 
         def _after():
-            self.controller.after(0, self.refresh_dates_checkboxes)
+            self.refresh_dates_checkboxes()
             self.controller.append_log("=== Escaneo terminado ===")
             self.controller.after(
                 0, lambda: show_success(
@@ -630,6 +649,26 @@ class MainScreen(ctk.CTkFrame):
             )
 
         self._run_action(_do, post_ui=_after)
+
+    def on_restore_dates(self):
+        if not Path(_AUTO_SAVE_BACKUP).is_file():
+            show_warning(self, "Sin respaldo", "No existe una lista anterior guardada.")
+            return
+        if not show_confirm(self, "Recuperar lista", "El respaldo puede contener pedidos ya aceptados. ¿Cargarlo para revisar las fechas?"):
+            return
+        self.vm.load_orders_json(_AUTO_SAVE_BACKUP)
+        self.refresh_dates_checkboxes()
+        self.controller.append_log("Lista anterior recuperada. Verifica el estado actual de los pedidos.")
+
+    def on_integrity_click(self):
+        dates = self._get_selected_dates()
+        if not dates:
+            show_warning(self, "Sin fechas", "Selecciona las fechas para validar.")
+            return
+        def done():
+            show_success(self, "Integridad validada", "Todos los pedidos seleccionados superaron la conciliación. Consulta el registro.")
+        self.vm._reset_cancel()
+        self._run_action(self.vm.validate_integrity, dates, post_ui=done)
 
     def on_process_click(self):
         selected_dates = self._get_selected_dates()

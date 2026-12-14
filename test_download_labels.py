@@ -90,6 +90,8 @@ class DownloadLabelsTests(unittest.TestCase):
         vm.days = self.days
         vm.service = Mock()
         vm._record_history = Mock()
+        vm._ensure_lot = Mock()
+        vm.validate_integrity = Mock()
         vm.request_cancel()
         vm.download_labels([self.batch.date])
         vm.service.accept_and_download_labels.assert_called_once_with(self.days, [self.batch.date], accept_orders=False)

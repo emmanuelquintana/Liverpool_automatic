@@ -68,5 +68,10 @@ orders_auto_save*.json
 history.json
 gmail.json
 
+# Windows/local browser and automation folders created by mistake
+C:\\EdgeProfiles\\LiverpoolAuto/
+C:\\EdgeProfiles\\LiverpoolAuto-worker-2/
+C:\\Liverpool\\auto/
+
 # Portal web (repositorio independiente)
 /portal/
