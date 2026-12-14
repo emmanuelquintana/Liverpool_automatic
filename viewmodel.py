@@ -202,10 +202,11 @@ class LiverpoolViewModel:
         self.validate_integrity(selected_dates, "guides")
         self._record_history("merge_labels", selected_dates)
 
-    def send_print_files_and_copy_guides(self, selected_dates: List[str]) -> dict:
+    def send_print_files_and_copy_guides(self, selected_dates: List[str], *, validate=True) -> dict:
         self._ensure_lot()
         self.export_manifests(selected_dates)
-        self.validate_integrity(selected_dates, "complete")
+        if validate:
+            self.validate_integrity(selected_dates, "complete")
         result = self.service.send_print_files_and_copy_guides(selected_dates)
         if result.get("sent") != len(selected_dates) or result.get("copied") != len(selected_dates) or result.get("manifests_attached") != len(selected_dates):
             raise RuntimeError(f"Envío/copia incompletos: {result}")

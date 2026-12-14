@@ -945,7 +945,8 @@ class MainScreen(ctk.CTkFrame):
             "Confirmar envío",
             "Cecilia y Almacén U4U recibirán el PDF de pedidos y el manifiesto de cada fecha. "
             "Si rebasan el límite juntos, se enviarán por separado. Si un PDF rebasa el límite por sí solo, "
-            "el programa intentará comprimir su copia para el correo. Las guías unidas se copiarán a imprimir.\n\n"
+            "el programa intentará comprimir su copia para el correo. Las guías unidas se copiarán a imprimir. "
+            "Este botón no bloqueará el envío por faltantes de integridad; solo requiere que existan los PDFs.\n\n"
             f"Fechas: {', '.join(selected_dates)}\n\n¿Continuar?",
         ):
             return
@@ -954,7 +955,7 @@ class MainScreen(ctk.CTkFrame):
         self.controller.append_log(f"=== Enviando pedidos para: {', '.join(selected_dates)} ===")
 
         def _do():
-            result_holder[0] = self.vm.send_print_files_and_copy_guides(selected_dates)
+            result_holder[0] = self.vm.send_print_files_and_copy_guides(selected_dates, validate=False)
 
         def _after():
             result = result_holder[0]
