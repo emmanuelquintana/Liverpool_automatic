@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Dict, List, Callable, Optional
 
 from email_delivery import send_print_emails_from_folder
-from models import AppConfig, DayBatch
+from models import AppConfig, DayBatch, Order
 from order_integrity import capture_lot, audit_lot
 from services import LiverpoolService
 
@@ -241,8 +241,66 @@ class LiverpoolViewModel:
         self.days = self.service.load_orders_from_json(filepath)
         self._lot = None
 
+    @staticmethod
+    def _merge_order(existing: Order, incoming: Order) -> Order:
+        """Merge two snapshots of one order, retaining the richest artifacts."""
+        if not existing.url and incoming.url:
+            existing.url = incoming.url
+        if not existing.fecha_clave and incoming.fecha_clave:
+            existing.fecha_clave = incoming.fecha_clave
+        if not existing.fecha_texto and incoming.fecha_texto:
+            existing.fecha_texto = incoming.fecha_texto
+        if incoming.estado and existing.estado in ("", "pending"):
+            existing.estado = incoming.estado
+
+        by_item = {(item.title, item.sku_oferta, item.talla): item for item in existing.items}
+        for item in incoming.items:
+            key = (item.title, item.sku_oferta, item.talla)
+            current = by_item.get(key)
+            if current is None:
+                existing.items.append(item)
+                by_item[key] = item
+            else:
+                current.qty = max(current.qty, item.qty)
+                if not current.screenshot_path and item.screenshot_path:
+                    current.screenshot_path = item.screenshot_path
+
+        by_tracking = {shipment.tracking_number: shipment for shipment in existing.shipments
+                       if shipment.tracking_number}
+        for shipment in incoming.shipments:
+            if shipment.tracking_number not in by_tracking:
+                existing.shipments.append(shipment)
+                by_tracking[shipment.tracking_number] = shipment
+
+        if existing.status != "ok" and incoming.status == "ok":
+            existing.status = "ok"
+        return existing
+
+    def load_and_merge_orders_json(self, filepaths: List[str]):
+        """Load multiple run snapshots and merge them by date and order ID."""
+        merged: Dict[str, DayBatch] = {}
+        for filepath in filepaths:
+            loaded = self.service.load_orders_from_json(filepath)
+            for date, batch in loaded.items():
+                target = merged.setdefault(date, DayBatch(date))
+                by_id = {order.order_id: order for order in target.orders if order.order_id}
+                for order in batch.orders:
+                    if not order.order_id:
+                        continue
+                    if order.order_id in by_id:
+                        self._merge_order(by_id[order.order_id], order)
+                    else:
+                        target.orders.append(order)
+                        by_id[order.order_id] = order
+        self.days = merged
+        self._lot = None
+        return merged
+
     def reprocess_orders_json(self, selected_dates: List[str]):
         self._reset_cancel()
-        self.service.reprocess_orders_execution(self.days, selected_dates)
+        try:
+            self.service.reprocess_orders_execution(self.days, selected_dates)
+        finally:
+            self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
         stats = self.get_batch_stats(selected_dates)
         self._record_history("reprocess", selected_dates, stats)

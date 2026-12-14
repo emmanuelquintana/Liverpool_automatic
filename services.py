@@ -1004,9 +1004,9 @@ class LiverpoolService:
         """
         Reproceso de lista guardada:
         1. Recorre pedidos cargados.
-        2. NO valida 'Pendiente de aceptación'.
-        3. Toma screenshots de detalles.
-        4. Descarga guías (si las hay).
+        2. Si sigue pendiente, acepta y descarga la guía.
+        3. Si ya está aceptado, entra directamente a Documentos y descarga la guía.
+        4. Toma screenshots de detalles.
         5. Genera Excel y PDF final.
         """
         if not selected_dates:
@@ -1050,11 +1050,14 @@ class LiverpoolService:
                             self.log(f"  [WARN] Falló screenshot detalles: {e}")
                             order.status = "error_details"
 
-                        # 3. Descargar guía (si existe)
+                        # 3. Aceptar solo si sigue pendiente; si ya está aceptado,
+                        #    _process_label_for_order entra directo a Documentos.
                         try:
-                            self._download_guide_only(driver, wait, order, day_dir, download_dir)
+                            self._process_label_for_order(
+                                driver, wait, order, day_dir, download_dir, accept_orders=True
+                            )
                         except Exception as e:
-                            self.log(f"  [WARN] No se pudo descargar guía: {e}")
+                            self.log(f"  [WARN] No se pudo aceptar/descargar guía: {e}")
 
                     except Exception as e:
                         self.log(f"  [ERROR] Falló reproceso pedido {order.order_id}: {e}")

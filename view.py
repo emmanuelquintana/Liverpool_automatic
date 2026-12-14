@@ -1099,7 +1099,7 @@ class ReprocessScreen(ctk.CTkFrame):
 
         ctk.CTkLabel(
             self.header,
-            text="Reprocesar Lista Guardada (Sin Validar Estado)",
+            text="Reprocesar pedidos por día (aceptar pendientes / descargar aceptados)",
             font=("Roboto Medium", 18)
         ).pack(pady=10)
 
@@ -1114,14 +1114,14 @@ class ReprocessScreen(ctk.CTkFrame):
         self.btn_load_last.pack(side="left", padx=(0, 6))
 
         self.btn_load = ctk.CTkButton(
-            self.btns_frame, text="📂 Cargar JSON",
+            self.btns_frame, text="📂 Cargar JSON(s)",
             command=self.on_load_json,
             fg_color="#f39c12", hover_color="#e67e22"
         )
         self.btn_load.pack(side="left", padx=(0, 6))
 
         self.btn_run_reprocess = ctk.CTkButton(
-            self.btns_frame, text="Ejecutar Reproceso",
+            self.btns_frame, text="Reprocesar día",
             command=self.on_run_reprocess,
             fg_color="#e74c3c", hover_color="#c0392b"
         )
@@ -1255,17 +1255,21 @@ class ReprocessScreen(ctk.CTkFrame):
             show_error(self, "Error de carga", f"No se pudo cargar el archivo:\n{e}")
 
     def on_load_json(self):
-        filepath = filedialog.askopenfilename(
-            title="Seleccionar archivo JSON de pedidos",
+        filepaths = filedialog.askopenfilenames(
+            title="Seleccionar uno o más JSON de pedidos",
             filetypes=[("JSON Files", "*.json"), ("All Files", "*.*")]
         )
-        if not filepath:
+        if not filepaths:
             return
         try:
-            self.controller.append_log(f"Cargando pedidos de: {filepath}")
-            self.vm.load_orders_json(filepath)
+            self.controller.append_log(
+                f"Combinando {len(filepaths)} JSON de pedidos: "
+                + ", ".join(Path(path).name for path in filepaths)
+            )
+            self.vm.load_and_merge_orders_json(list(filepaths))
             self._refresh_dates()
-            show_success(self, "Carga exitosa", "Se han cargado los pedidos del archivo JSON.")
+            total = sum(len(batch.orders) for batch in self.vm.days.values())
+            show_success(self, "JSON combinados", f"{total} pedidos disponibles para reprocesar.")
         except Exception as e:
             show_error(self, "Error de carga", f"No se pudo cargar el archivo:\n{e}")
 
