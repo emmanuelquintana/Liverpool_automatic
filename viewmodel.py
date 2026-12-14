@@ -73,14 +73,20 @@ class LiverpoolViewModel:
 
     def scan_orders(self):
         self._reset_cancel()
-        self.days = self.service.scan_orders()
-        try:
-            import shutil, os
-            if os.path.exists(AUTO_SAVE_PATH):
-                shutil.copy2(AUTO_SAVE_PATH, _AUTO_SAVE_BACKUP)
-            self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
-        except Exception as e:
-            self._log_proxy(f"[WARN] Auto-guardado falló: {e}")
+        scanned = self.service.scan_orders()
+        if self._cancel_event.is_set():
+            raise RuntimeError("Escaneo cancelado; se conserva la lista anterior.")
+        import json, shutil
+        previous = Path(AUTO_SAVE_PATH)
+        if previous.exists():
+            try:
+                saved = json.loads(previous.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                saved = {}
+            if isinstance(saved, dict) and any(batch.get("orders") for batch in saved.values() if isinstance(batch, dict)):
+                shutil.copy2(previous, _AUTO_SAVE_BACKUP)
+        self.service.save_orders_to_json(scanned, AUTO_SAVE_PATH)
+        self.days = scanned
         total = sum(len(b.orders) for b in self.days.values())
         self._record_history("scan", list(self.days.keys()), {"total": total})
 

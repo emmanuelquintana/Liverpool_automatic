@@ -3,6 +3,7 @@ import base64
 import os
 import re
 import time
+import unicodedata
 import io
 import shutil
 from concurrent.futures import ThreadPoolExecutor
@@ -38,6 +39,15 @@ from config import (
     PENDING_TEXT,
     TIMEOUT,
 )
+
+
+def _normalize_status(value):
+    return " ".join("".join(c for c in unicodedata.normalize("NFKD", str(value or ""))
+                            if not unicodedata.combining(c)).casefold().split())
+
+
+def _pending_status(value):
+    return _normalize_status(PENDING_TEXT) in _normalize_status(value)
 
 
 def _is_sent_status(status: str) -> bool:
@@ -282,13 +292,16 @@ class LiverpoolService:
 
             fecha_clave = self._parse_fecha_clave(fecha_texto)
 
-            estado = ""
+            chips = row.find_elements(By.XPATH, ".//*[contains(@class,'MuiChip-label')]")
             spans = row.find_elements(By.TAG_NAME, "span")
-            for sp in spans:
-                txt = sp.text.strip()
-                if any(value in txt.casefold() for value in ("pendiente", "entregado", "listo", "enviado")):
-                    estado = txt
-                    break
+            candidates = [el.text.strip() for el in chips + spans + tds if el.text.strip()]
+            estado = next((txt for txt in candidates if _pending_status(txt)), "")
+            if not estado:
+                estado = next((txt for txt in candidates if any(
+                    word in _normalize_status(txt) for word in
+                    ("pendiente", "entregado", "listo", "enviado", "aceptado",
+                     "cancelado", "rechazado", "devuelto", "reembolsado", "en preparacion", "en transito")
+                )), "")
 
             orders.append(
                 Order(
@@ -330,9 +343,13 @@ class LiverpoolService:
 
                 orders_page = self._collect_orders_from_table(driver)
 
+                if self._is_cancelled():
+                    raise RuntimeError("Escaneo cancelado; se conserva la lista anterior.")
+                if any(not o.order_id or not o.fecha_clave or not o.estado for o in orders_page):
+                    raise RuntimeError(f"Página {page_index}: datos incompletos; no se reemplazará la lista anterior.")
                 page_has_pending = False
                 for o in orders_page:
-                    if PENDING_TEXT in o.estado:
+                    if _pending_status(o.estado):
                         page_has_pending = True
                         if not o.fecha_clave:
                             continue
@@ -383,10 +400,7 @@ class LiverpoolService:
                     page_index += 1
 
                 except Exception as e:
-                    self.log(
-                        f"No se encontró botón 'siguiente'. Fin del paginado. Detalle: {e}"
-                    )
-                    break
+                    raise RuntimeError(f"No se pudo verificar el paginado en página {page_index}; escaneo incompleto.") from e
                 # -------------------------------------
 
             total_pend = sum(len(batch.orders) for batch in days.values())
