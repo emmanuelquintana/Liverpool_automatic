@@ -26,7 +26,16 @@ def pdf_pages(path):
     try:
         with Path(path).open("rb") as stream:
             reader = PdfReader(stream)
-            return len(reader.pages) if not reader.is_encrypted else 0
+            # Algunas guías descargadas por el portal vienen marcadas como
+            # cifradas aunque aceptan la contraseña vacía. PyPDF2 puede leer
+            # sus páginas, pero `is_encrypted` por sí solo las hacía pasar
+            # como inválidas y las excluía del PDF unificado.
+            if reader.is_encrypted:
+                try:
+                    reader.decrypt("")
+                except Exception:
+                    pass
+            return len(reader.pages)
     except Exception:
         return 0
 

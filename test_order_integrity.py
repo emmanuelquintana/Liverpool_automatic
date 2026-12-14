@@ -58,6 +58,15 @@ class IntegrityTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "duplicado"):
             capture_lot(self.days, self.root)
 
+    def test_encrypted_pdf_with_empty_password_is_valid(self):
+        path = self.root / "guide.pdf"
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.encrypt("")
+        with path.open("wb") as stream:
+            writer.write(stream)
+        self.assertEqual(pdf_pages(path), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
