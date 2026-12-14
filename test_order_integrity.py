@@ -17,13 +17,18 @@ class IntegrityTests(unittest.TestCase):
         self.order = Order("123456", "https://example.com/123456", self.date, "", "Pendiente de aceptación")
         self.days = {self.date: DayBatch(self.date, [self.order])}
 
-    def test_scan_preserves_intentional_stop(self):
+    def test_scan_reaches_later_pages_after_page_without_pending_orders(self):
         service = LiverpoolService(AppConfig(self.root, self.root, ""))
         service._init_driver = Mock()
-        nonpending = Order("987654", "https://example.com/987654", self.date, "", "Enviado")
-        with patch.object(service, "_check_and_handle_login"), patch.object(service, "_set_page_size_250"), patch.object(service, "_collect_orders_from_table", return_value=[nonpending]) as page, patch("services.WebDriverWait"):
-            self.assertEqual(service.scan_orders(), {})
-            page.assert_called_once()
+        old = Order("987654", "https://example.com/987654", "2026-12-11", "", "Enviado")
+        newer = Order("987655", "https://example.com/987655", "2026-12-12", "", "Pendiente de aceptación")
+        newest = Order("987656", "https://example.com/987656", "2026-12-13", "", "Pendiente de aceptación")
+        with patch.object(service, "_check_and_handle_login"), patch.object(service, "_set_page_size_250"), patch.object(service, "_collect_orders_from_table", side_effect=[[old], [newer, newest]]) as page, patch("services.WebDriverWait") as wait, patch("services.time.sleep"):
+            wait.return_value.until.return_value.is_enabled.side_effect = [True, False]
+            days = service.scan_orders()
+            self.assertEqual([o.order_id for o in days["2026-12-12"].orders], [newer.order_id])
+            self.assertEqual([o.order_id for o in days["2026-12-13"].orders], [newest.order_id])
+            self.assertEqual(page.call_count, 2)
         self.assertTrue(_pending_status("  PENDIENTE  DE ACEPTACION "))
 
     def test_missing_original_detected_even_if_current_list_empty(self):

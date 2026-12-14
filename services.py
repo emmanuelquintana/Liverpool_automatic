@@ -373,13 +373,6 @@ class LiverpoolService:
                     f"{'con' if page_has_pending else 'sin'} pendientes de aceptación."
                 )
 
-                if orders_page and not page_has_pending:
-                    self.log(
-                        "Se encontró una página sin 'Pendiente de aceptación'. "
-                        "Se detiene el paginado."
-                    )
-                    break
-
                 # ---------- siguiente página ----------
                 try:
                     wait_page = WebDriverWait(driver, 10)
