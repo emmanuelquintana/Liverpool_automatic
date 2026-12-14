@@ -5,7 +5,7 @@ import unittest
 
 from PyPDF2 import PdfReader, PdfWriter
 
-from models import AppConfig, DayBatch, Order
+from models import AppConfig, DayBatch, Order, OrderItem
 from services import LiverpoolService
 from viewmodel import LiverpoolViewModel
 
@@ -21,7 +21,7 @@ class DownloadLabelsTests(unittest.TestCase):
         self.service._init_driver = Mock(return_value=self.driver)
         self.service._accept_and_download_for_order = Mock()
         self.batch = DayBatch("2026-10-30", [
-            Order("123", "https://example.com/123", "2026-10-30", "", "Aceptado"),
+            Order("123", "https://example.com/123", "2026-10-30", "", "Aceptado", status="ok"),
         ])
         self.days = {
             self.batch.date: self.batch,
@@ -29,6 +29,9 @@ class DownloadLabelsTests(unittest.TestCase):
                 Order("999", "https://example.com/999", "2026-10-29", "", "Aceptado"),
             ]),
         }
+        self.capture = self.base / "capture.png"
+        self.capture.write_bytes(b"validated capture")
+        self.batch.orders[0].items = [OrderItem("Producto", 1, self.capture)]
 
     def write_pdf(self, **kwargs):
         output = kwargs["day_dir"] / "guias" / f"{kwargs['order'].order_id}.pdf"
@@ -75,6 +78,13 @@ class DownloadLabelsTests(unittest.TestCase):
         self.service.accept_and_download_labels(self.days, [self.batch.date])
         self.service._accept_and_download_for_order.assert_called_once()
         self.driver.quit.assert_called_once()
+
+    def test_acceptance_is_blocked_when_details_are_incomplete(self):
+        self.batch.orders[0].status = "error_incomplete_details"
+        with self.assertRaisesRegex(RuntimeError, "No se puede aceptar"):
+            self.service.accept_and_download_labels(self.days, [self.batch.date])
+        self.service._accept_and_download_for_order.assert_not_called()
+        self.service._init_driver.assert_not_called()
 
     def test_cancelled_download_does_not_start_orders_or_retries(self):
         self.service._is_cancelled = Mock(return_value=True)

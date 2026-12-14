@@ -1,5 +1,6 @@
 # services.py
 import base64
+import binascii
 import os
 import re
 import time
@@ -519,6 +520,65 @@ class LiverpoolService:
         except Exception:
             return ""
 
+    @staticmethod
+    def _items_signature(items: List[OrderItem]):
+        return tuple((item.title, item.qty, item.sku_oferta, item.talla) for item in items)
+
+    def _wait_for_stable_detail(self, driver, expected_order_id: str, timeout: int):
+        """Wait until the real ID and the item payload are present and stable."""
+        previous = None
+        stable_since = None
+
+        def ready(browser):
+            nonlocal previous, stable_since
+            actual_id = self._get_order_id_from_detail(browser)
+            if actual_id != expected_order_id:
+                previous = None
+                stable_since = None
+                return False
+            try:
+                raw_items = browser.execute_script(DETAIL_ITEMS_JS) or []
+                items = self._items_from_raw(raw_items)
+            except Exception:
+                previous = None
+                stable_since = None
+                return False
+            if not items or any(item.qty <= 0 for item in items):
+                previous = None
+                stable_since = None
+                return False
+            signature = self._items_signature(items)
+            now = time.monotonic()
+            if signature != previous:
+                previous, stable_since = signature, now
+                return False
+            return items if stable_since is not None and now - stable_since >= 0.8 else False
+
+        return WebDriverWait(driver, timeout, poll_frequency=0.2).until(
+            ready, message=f"El detalle de {expected_order_id} no cargó un ID y artículos estables."
+        )
+
+    @staticmethod
+    def _items_from_raw(raw_items) -> List[OrderItem]:
+        items: List[OrderItem] = []
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            title = (raw.get("title") or "").strip()
+            if not title:
+                continue
+            try:
+                qty = int(raw.get("qtyNumber") or 1)
+            except Exception:
+                qty = 0
+            items.append(OrderItem(
+                title=title,
+                qty=qty,
+                sku_oferta=(raw.get("skuOferta") or "").strip(),
+                talla=(raw.get("talla") or "").strip(),
+            ))
+        return items
+
     def _is_order_pending(self, driver: webdriver.Edge) -> bool:
         """
         Verifica si en el detalle del pedido sigue apareciendo el estado
@@ -547,37 +607,7 @@ class LiverpoolService:
         )
         self.log(f"  [DEBUG] JS devolvió {len(raw_items)} ítems.")
 
-        items: List[OrderItem] = []
-
-        for raw in raw_items:
-            if not isinstance(raw, dict):
-                continue
-
-            title = (raw.get("title") or "").strip()
-            if not title:
-                continue
-
-            qty_number = raw.get("qtyNumber")
-            if qty_number is None:
-                qty_number = 1
-
-            try:
-                qty_number = int(qty_number)
-            except Exception:
-                qty_number = 1
-
-            sku_oferta = (raw.get("skuOferta") or "").strip()
-            talla = (raw.get("talla") or "").strip()
-
-            item = OrderItem(
-                title=title,
-                qty=qty_number,
-                sku_oferta=sku_oferta,
-                talla=talla,
-            )
-            items.append(item)
-
-        return items
+        return self._items_from_raw(raw_items)
 
     def _take_item_screenshots(self, driver: webdriver.Edge, order: Order, day_dir: Path):
         """
@@ -592,7 +622,8 @@ class LiverpoolService:
 
         for item_idx, item in enumerate(order.items):
             img_path = order_dir / f"{order.order_id}_item{item_idx + 1}.png"
-            item.screenshot_path = None
+            if item.screenshot_path and item.screenshot_path.is_file():
+                continue
             ok = take_item_screenshot(
                 driver, item_idx, str(img_path), logger=self.log, expected_title=item.title,
             )
@@ -605,6 +636,50 @@ class LiverpoolService:
 
             # Una imagen por ítem; se reutiliza para las unidades (qty)
             item.screenshot_path = img_path
+
+    def _capture_order_details_with_retries(self, driver, order: Order, day_dir: Path, attempts: int = 3):
+        """Capture a complete order, retrying late-rendered details without losing successes."""
+        last_error = None
+        for attempt in range(attempts):
+            if self._is_cancelled():
+                raise RuntimeError("Operación cancelada por el usuario.")
+            try:
+                previous_items = {
+                    (item.title, item.qty, item.sku_oferta, item.talla): item.screenshot_path
+                    for item in order.items
+                    if item.screenshot_path and item.screenshot_path.is_file()
+                }
+                fresh_items = self._wait_for_stable_detail(driver, order.order_id, max(10, self._timeout))
+                for item in fresh_items:
+                    key = (item.title, item.qty, item.sku_oferta, item.talla)
+                    if key in previous_items:
+                        item.screenshot_path = previous_items[key]
+                order.items = fresh_items
+                if not self._is_order_pending(driver):
+                    raise RuntimeError("el pedido ya no está pendiente de aceptación")
+                self._take_item_screenshots(driver, order, day_dir)
+                complete = bool(order.items) and all(
+                    item.qty > 0 and item.screenshot_path and item.screenshot_path.is_file()
+                    for item in order.items
+                )
+                if complete:
+                    return True
+                last_error = RuntimeError("faltan artículos o capturas válidas")
+            except Exception as error:
+                last_error = error
+            if attempt + 1 < attempts:
+                delay = 2 ** attempt
+                self.log(f"  [RETRY] Detalle/capturas incompletos para {order.order_id}; reintento en {delay}s.")
+                time.sleep(delay)
+                driver.get(order.url)
+                WebDriverWait(driver, max(10, self._timeout)).until(
+                    EC.presence_of_element_located(
+                        (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
+                    )
+                )
+        if last_error:
+            raise last_error
+        return False
 
     def process_details_dry_run(self, days: Dict[str, DayBatch], selected_dates: List[str]):
         """
@@ -653,62 +728,12 @@ class LiverpoolService:
                             )
                         )
 
-                        # Validar que el ID de detalle coincide con el de la tabla
-                        detail_order_id = self._get_order_id_from_detail(driver)
-                        if detail_order_id != order.order_id:
-                            self.log(
-                                f"  [WARN] ID detalle ({detail_order_id}) "
-                                f"!= listado ({order.order_id}). "
-                                "Marcando como error."
-                            )
-                            order.status = "error_id_mismatch"
-                            continue
-
-                        # --- Verificación robusta de 'Pendiente de aceptación' ---
-                        try:
-                            WebDriverWait(driver, self._timeout).until(
-                                EC.presence_of_element_located(
-                                    (
-                                        By.XPATH,
-                                        "//span[contains(@class,'MuiChip-label') "
-                                        "and contains(normalize-space(.),"
-                                        "'Pendiente de aceptación')]",
-                                    )
-                                )
-                            )
-                        except Exception:
-                            self.log(
-                                "  [INFO] El estado del pedido ya no es "
-                                "'Pendiente de aceptación'. Se salta."
-                            )
-                            order.status = "skipped"
-                            continue
-
-                        chip_elems = driver.find_elements(
-                            By.XPATH,
-                            "//span[contains(@class,'MuiChip-label') "
-                            "and contains(normalize-space(.),'Pendiente de aceptación')]",
-                        )
-                        if not chip_elems:
-                            self.log(
-                                "  [INFO] El estado del pedido ya no es "
-                                "'Pendiente de aceptación'. Se salta."
-                            )
-                            order.status = "skipped"
-                            continue
-
-                        order.items = self._get_items_from_detail(driver)
-
-                        # Screenshots por ítem
-                        self._take_item_screenshots(driver, order, day_dir)
-
-                        order.status = "ok" if order.items and all(
-                            item.qty > 0 and item.screenshot_path and item.screenshot_path.is_file()
-                            for item in order.items) else "error_incomplete_details"
+                        self._capture_order_details_with_retries(driver, order, day_dir)
+                        order.status = "ok"
 
                     except Exception as e:
                         self.log(f"  [ERROR] Procesando pedido {order.order_id}: {e}")
-                        order.status = "error"
+                        order.status = "error_incomplete_details"
 
                 # Generar archivos (Excel + PDF) para este día
                 self._generate_outputs_for_day(batch, day_dir)
@@ -739,6 +764,28 @@ class LiverpoolService:
         if not selected_dates:
             self.log("No hay fechas seleccionadas para Fase 2.")
             return
+
+        if accept_orders:
+            selected_orders = [
+                order for date in selected_dates
+                for order in (days.get(date).orders if days.get(date) else [])
+            ]
+            ids = [order.order_id for order in selected_orders]
+            if any(not order_id for order_id in ids) or len(ids) != len(set(ids)):
+                raise RuntimeError("Hay pedidos con ID vacío o duplicado; no se puede aceptar.")
+            incomplete = [
+                order.order_id
+                for order in selected_orders
+                if not order.order_id or order.status != "ok" or not order.items or any(
+                    item.qty <= 0 or not item.screenshot_path or not item.screenshot_path.is_file()
+                    for item in order.items
+                )
+            ]
+            if incomplete:
+                raise RuntimeError(
+                    "No se puede aceptar: faltan detalles o capturas válidas para "
+                    + ", ".join(incomplete)
+                )
 
         total = sum(len(days[date].orders) for date in selected_dates if date in days)
         if total > 10:
@@ -2188,7 +2235,7 @@ def take_item_screenshot(driver, item_index: int, out_path: str, logger=print, *
 
         logger(f"    [INFO] Captura completa ítem {item_index + 1}: {width}x{height}")
         return True
-    except (WebDriverException, OSError, ValueError, KeyError) as error:
+    except (WebDriverException, OSError, ValueError, KeyError, binascii.Error, TypeError) as error:
         reason = getattr(error, "msg", None) or str(error)
         logger(f"    [ERROR] No se guardó la captura del ítem {item_index + 1}: {reason}")
         return False

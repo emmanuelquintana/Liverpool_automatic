@@ -7,7 +7,7 @@ import unittest
 
 from PyPDF2 import PdfReader, PdfWriter
 
-from models import AppConfig, DayBatch, Order
+from models import AppConfig, DayBatch, Order, OrderItem
 from services import LiverpoolService
 
 
@@ -30,6 +30,12 @@ class ParallelLabelsTests(unittest.TestCase):
             ])
             for date, indexes in (("2026-10-30", range(6)), ("2026-10-29", range(6, 11)))
         }
+        self.capture = self.base / "capture.png"
+        self.capture.write_bytes(b"validated capture")
+        for batch in self.days.values():
+            for order in batch.orders:
+                order.status = "ok"
+                order.items = [OrderItem("Producto", 1, self.capture)]
 
     def exercise(self, accept_orders, fail_start=(), retry_order=None, cancel=False):
         test = self
