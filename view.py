@@ -1070,7 +1070,7 @@ class MainScreen(ctk.CTkFrame):
         def _after():
             self.controller.append_log("=== Proceso de Atrasados completado ===")
             stats = self.vm.get_batch_stats(selected_dates)
-            msg = f"Screenshots y guías procesadas.\n\n{_stats_msg(stats)}"
+            msg = f"Screenshots, guías y manifiestos generados.\n\n{_stats_msg(stats)}"
             self.controller.after(
                 0, lambda: show_success(self, "Proceso de atrasados completado", msg))
 

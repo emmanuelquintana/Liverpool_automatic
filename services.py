@@ -1414,80 +1414,152 @@ class LiverpoolService:
         download_dir = self.config.download_dir or (Path.home() / "Downloads")
         download_dir.mkdir(parents=True, exist_ok=True)
 
+        active_dates = []
+        total_orders = 0
+        for date in selected_dates:
+            batch = days.get(date)
+            if not batch or not batch.orders:
+                self.log(f"No hay pedidos en memoria para la fecha {date}. Primero escanea.")
+                continue
+            sent_count = sum(_is_sent_status(order.estado) for order in batch.orders)
+            batch.orders[:] = [order for order in batch.orders if not _is_sent_status(order.estado)]
+            if sent_count:
+                self.log(f"[{date}] Se ignoraron {sent_count} pedido(s) con estado Enviado.")
+            if batch.orders:
+                active_dates.append(date)
+                total_orders += len(batch.orders)
+
+        if not active_dates:
+            return
+
+        if total_orders > 10:
+            return self._process_old_orders_parallel(days, active_dates, download_dir, total_orders)
+
         driver = self._init_driver()
         wait = WebDriverWait(driver, self._timeout)
-
         try:
-            for date in selected_dates:
-                batch = days.get(date)
-                if not batch or not batch.orders:
-                    self.log(f"No hay pedidos en memoria para la fecha {date}. Primero escanea.")
-                    continue
-
-                sent_count = sum(_is_sent_status(order.estado) for order in batch.orders)
-                batch.orders = [order for order in batch.orders if not _is_sent_status(order.estado)]
-                if sent_count:
-                    self.log(f"[{date}] Se ignoraron {sent_count} pedido(s) con estado Enviado.")
-                if not batch.orders:
-                    self.log(f"No hay pedidos atrasados por procesar para la fecha {date}.")
-                    continue
-
+            completed = 0
+            for date in active_dates:
+                batch = days[date]
                 self.log(f"\n=== Procesando pedidos antiguos para {date} ===")
                 day_dir = self.config.base_dir / date
                 day_dir.mkdir(parents=True, exist_ok=True)
-
-                total = len(batch.orders)
-                for idx, order in enumerate(batch.orders, start=1):
+                for order in batch.orders:
                     if self._is_cancelled():
                         self.log("  [INFO] Operación cancelada por el usuario.")
                         return
-                    self._notify_progress(idx, total, f"Antiguo {order.order_id}")
-                    self.log(f"[{date}] Procesando antiguo {order.order_id} ({idx}/{total})")
-
-                    try:
-                        # A) Ir al detalle
-                        driver.get(order.url)
-                        wait.until(EC.presence_of_element_located(
-                            (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
-                        ))
-
-                        # B) Tomar screenshots (lógica reutilizada de Dry-Run)
-                        try:
-                            items_list = self._get_items_from_detail(driver)
-                            order.items = items_list
-                            # Screenshots
-                            self._take_item_screenshots(driver, order, day_dir)
-                            order.status = "ok" 
-                        except Exception as e:
-                            self.log(f"  [WARN] No se pudieron tomar screenshots: {e}")
-                            order.status = "error_screenshots"
-
-                        # C) Descargar guía (SIN aceptar)
-                        self._download_guide_only(
-                            driver=driver,
-                            wait=wait,
-                            order=order,
-                            day_dir=day_dir,
-                            download_dir=download_dir
-                        )
-
-                    except Exception as e:
-                        self.log(f"  [ERROR] Falló proceso antiguo para {order.order_id}: {e}")
-
-                # 3. Generar Outputs
-                # Reintentar guías faltantes
+                    completed += 1
+                    self._notify_progress(completed, total_orders, f"Antiguo {order.order_id}")
+                    self._process_old_order(driver, wait, order, day_dir, download_dir)
                 self._retry_missing_guides(batch, day_dir, driver, accept_orders=False)
-
-                # Generar Excel y PDF visual
                 self._generate_outputs_for_day(batch, day_dir)
-                
-                # Unir guías
                 self._merge_labels_for_day(batch, day_dir, phase_label="OldOrders")
-
                 self.log(f"=== Fin proceso antiguos para {date} ===")
-
         finally:
-            driver.quit()
+            self._cleanup_driver(driver)
+
+    def _process_old_order(self, driver, wait, order, day_dir, download_dir):
+        self.log(f"[{order.fecha_clave}] Procesando antiguo {order.order_id}")
+        try:
+            driver.get(order.url)
+            wait.until(EC.presence_of_element_located(
+                (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
+            ))
+            try:
+                order.items = self._get_items_from_detail(driver)
+                self._take_item_screenshots(driver, order, day_dir)
+                order.status = "ok"
+            except Exception as error:
+                self.log(f"  [WARN] No se pudieron tomar screenshots: {error}")
+                order.status = "error_screenshots"
+            self._download_guide_only(driver, wait, order, day_dir, download_dir)
+        except Exception as error:
+            self.log(f"  [ERROR] Falló proceso antiguo para {order.order_id}: {error}")
+
+    def _process_old_orders_parallel(self, days, selected_dates, download_dir, total_orders):
+        jobs = Queue()
+        for date in selected_dates:
+            for order in days[date].orders:
+                jobs.put((date, order))
+
+        worker_count = min(3, total_orders)
+        download_root = self.config.base_dir / ".parallel-old-orders" / uuid4().hex
+        startup_lock, progress_lock = Lock(), Lock()
+        completed = 0
+        assigned_by_worker = {}
+        self.log(f"[PARALELO ATRASADOS] {total_orders} pedidos: se usarán {worker_count} navegadores.")
+
+        def run_worker(number):
+            nonlocal completed
+            profile = self.config.edge_user_data_dir
+            if profile:
+                profile = Path(str(profile) + f"-old-worker-{number}")
+            worker = LiverpoolService(
+                replace(self.config, edge_user_data_dir=profile,
+                        download_dir=download_root / f"browser-{number}"),
+                input_callback=self.input_callback, cancel_event=self.cancel_event,
+            )
+            worker.log = lambda message: self.log(f"[Atrasados navegador {number}] {message}")
+            driver = None
+            assigned = {}
+            try:
+                with startup_lock:
+                    if self._is_cancelled() or jobs.empty():
+                        return
+                    driver = worker._init_driver()
+                    first_date, first_order = jobs.queue[0]
+                    driver.get(first_order.url)
+                    if worker.input_callback:
+                        worker._check_and_handle_login(driver)
+                    wait = WebDriverWait(driver, self._timeout)
+                    wait.until(EC.presence_of_element_located(
+                        (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
+                    ))
+
+                while not self._is_cancelled():
+                    try:
+                        date, order = jobs.get_nowait()
+                    except Empty:
+                        break
+                    assigned.setdefault(date, DayBatch(date)).orders.append(order)
+                    day_dir = self.config.base_dir / date
+                    day_dir.mkdir(parents=True, exist_ok=True)
+                    worker._process_old_order(driver, wait, order, day_dir, worker.config.download_dir)
+                    with progress_lock:
+                        completed += 1
+                        self._notify_progress(completed, total_orders, f"Navegador {number}: {order.order_id}")
+
+                for date, batch in assigned.items():
+                    worker._retry_missing_guides(
+                        batch, self.config.base_dir / date, driver, accept_orders=False
+                    )
+                assigned_by_worker[number] = assigned
+            finally:
+                if driver is not None:
+                    worker._cleanup_driver(driver)
+
+        errors = []
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(run_worker, number) for number in range(1, worker_count + 1)]
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as error:
+                    errors.append(error)
+                    self.log(f"[WARN PARALELO ATRASADOS] Un navegador no pudo continuar: {error}")
+
+        for date in selected_dates:
+            batch = days.get(date)
+            if not batch:
+                continue
+            day_dir = self.config.base_dir / date
+            self._generate_outputs_for_day(batch, day_dir)
+            self._merge_labels_for_day(batch, day_dir, phase_label="OldOrders")
+
+        if not self._is_cancelled() and (not jobs.empty() or completed < total_orders):
+            raise RuntimeError(
+                f"Quedaron {total_orders - completed} pedidos antiguos sin procesar."
+            ) from (errors[0] if errors else None)
 
     def _download_guide_only(
         self,

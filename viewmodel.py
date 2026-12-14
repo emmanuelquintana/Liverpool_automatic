@@ -231,7 +231,11 @@ class LiverpoolViewModel:
 
     def process_old_orders_execution(self, selected_dates: List[str]):
         self._reset_cancel()
-        self.service.process_old_orders_execution(self.days, selected_dates)
+        try:
+            self.service.process_old_orders_execution(self.days, selected_dates)
+        finally:
+            self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
+        self.export_manifests(selected_dates)
         stats = self.get_batch_stats(selected_dates)
         self._record_history("process_old", selected_dates, stats)
 
