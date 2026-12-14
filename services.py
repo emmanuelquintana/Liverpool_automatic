@@ -1472,6 +1472,8 @@ class LiverpoolService:
             except Exception as error:
                 self.log(f"  [WARN] No se pudieron tomar screenshots: {error}")
                 order.status = "error_screenshots"
+            # Capturar rastreos para que el manifiesto final tenga sus datos.
+            self._capture_shipments_from_shipping_tab(driver, order)
             self._download_guide_only(driver, wait, order, day_dir, download_dir)
         except Exception as error:
             self.log(f"  [ERROR] Falló proceso antiguo para {order.order_id}: {error}")
