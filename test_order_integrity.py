@@ -17,11 +17,11 @@ class IntegrityTests(unittest.TestCase):
         self.order = Order("123456", "https://example.com/123456", self.date, "", "Pendiente de aceptación")
         self.days = {self.date: DayBatch(self.date, [self.order])}
 
-    def test_scan_preserves_intentional_stop(self):
+    def test_scan_stops_after_a_populated_page_without_pending_orders(self):
         service = LiverpoolService(AppConfig(self.root, self.root, ""))
         service._init_driver = Mock()
-        nonpending = Order("987654", "https://example.com/987654", self.date, "", "Enviado")
-        with patch.object(service, "_check_and_handle_login"), patch.object(service, "_set_page_size_250"), patch.object(service, "_collect_orders_from_table", return_value=[nonpending]) as page, patch("services.WebDriverWait"):
+        old = Order("987654", "https://example.com/987654", "2026-12-11", "", "Enviado")
+        with patch.object(service, "_check_and_handle_login"), patch.object(service, "_set_page_size_250"), patch.object(service, "_collect_orders_from_table", return_value=[old]) as page, patch.object(service, "_wait_for_orders_page"), patch("services.WebDriverWait"):
             self.assertEqual(service.scan_orders(), {})
             page.assert_called_once()
         self.assertTrue(_pending_status("  PENDIENTE  DE ACEPTACION "))
