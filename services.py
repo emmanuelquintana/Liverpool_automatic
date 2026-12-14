@@ -324,6 +324,31 @@ class LiverpoolService:
 
     # ---------- ESCANEO /orders ----------
 
+    @staticmethod
+    def _orders_page_marker(driver):
+        try:
+            rows = list(driver.find_elements(By.XPATH, "//table//tbody//tr"))
+        except TypeError:
+            return ()
+        marker = []
+        for row in rows[:3]:
+            try:
+                link = row.find_element(By.XPATH, './/a[contains(@href,"/orders/detail/")]')
+                marker.append((link.text.strip(), link.get_attribute("href")))
+            except Exception:
+                continue
+        return tuple(marker)
+
+    def _wait_for_orders_page(self, driver, previous_marker=None):
+        """Wait for the table rows of the requested page, not a transient empty render."""
+        def loaded(browser):
+            marker = self._orders_page_marker(browser)
+            return marker if marker and marker != previous_marker else False
+
+        return WebDriverWait(driver, max(10, self._timeout), poll_frequency=0.25).until(
+            loaded, message="La tabla de pedidos no terminó de cargar."
+        )
+
     def scan_orders(self) -> Dict[str, DayBatch]:
         """
         Escanea /orders hasta que una página con pedidos fuera de Fulfillment
@@ -343,6 +368,7 @@ class LiverpoolService:
 
             # Intentar fijar 250 por página
             self._set_page_size_250(driver)
+            self._wait_for_orders_page(driver)
 
             page_index = 1
             seen_ids: set = set()  # Evita duplicados entre páginas
@@ -373,9 +399,17 @@ class LiverpoolService:
                     f"{'con' if page_has_pending else 'sin'} pendientes de aceptación."
                 )
 
+                if orders_page and not page_has_pending:
+                    self.log(
+                        "Se encontró una página sin 'Pendiente de aceptación'. "
+                        "Se detiene el paginado."
+                    )
+                    break
+
                 # ---------- siguiente página ----------
                 try:
                     wait_page = WebDriverWait(driver, 10)
+                    previous_marker = self._orders_page_marker(driver)
 
                     next_btn = wait_page.until(
                         EC.presence_of_element_located(
@@ -396,8 +430,7 @@ class LiverpoolService:
                         )
                     )
                     driver.execute_script("arguments[0].click();", next_btn)
-
-                    time.sleep(2)
+                    self._wait_for_orders_page(driver, previous_marker)
                     page_index += 1
 
                 except Exception as e:
