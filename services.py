@@ -61,6 +61,11 @@ def _accepted_status(value):
 def _is_sent_status(status: str) -> bool:
     return "enviado" in (status or "").casefold()
 
+
+def _is_cancelled_status(status: str) -> bool:
+    normalized = _normalize_status(status)
+    return any(word in normalized for word in ("cancelado", "cancelada", "pedido cancelado"))
+
 # Ruta base de este archivo
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 JS_DIR = os.path.join(BASE_DIR, "js")
@@ -303,7 +308,11 @@ class LiverpoolService:
             chips = row.find_elements(By.XPATH, ".//*[contains(@class,'MuiChip-label')]")
             spans = row.find_elements(By.TAG_NAME, "span")
             candidates = [el.text.strip() for el in chips + spans + tds if el.text.strip()]
-            estado = next((txt for txt in candidates if _pending_status(txt)), "")
+            # Cancelado tiene prioridad: algunas filas conservan textos de estados
+            # anteriores y no deben entrar al lote aunque también aparezca pendiente.
+            estado = next((txt for txt in candidates if _is_cancelled_status(txt)), "")
+            if not estado:
+                estado = next((txt for txt in candidates if _pending_status(txt)), "")
             if not estado:
                 estado = next((txt for txt in candidates if any(
                     word in _normalize_status(txt) for word in
@@ -383,6 +392,9 @@ class LiverpoolService:
                     raise RuntimeError(f"Página {page_index}: datos incompletos; no se reemplazará la lista anterior.")
                 page_has_pending = False
                 for o in orders_page:
+                    if _is_cancelled_status(o.estado):
+                        self.log(f"Pedido {o.order_id} ignorado por estado cancelado.")
+                        continue
                     if _pending_status(o.estado):
                         page_has_pending = True
                         if not o.fecha_clave:
@@ -478,6 +490,9 @@ class LiverpoolService:
 
                 for o in orders_page:
                     if not o.fecha_clave:
+                        continue
+                    if _is_cancelled_status(o.estado):
+                        self.log(f"Pedido {o.order_id} ignorado por estado cancelado.")
                         continue
                     
                     # 1. Si fecha < start_date -> Ya nos pasamos, son muy viejos viajos. FIN.

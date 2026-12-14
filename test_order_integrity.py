@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from PyPDF2 import PdfWriter
 from models import AppConfig, DayBatch, Order
-from services import LiverpoolService, _pending_status
+from services import LiverpoolService, _pending_status, _is_cancelled_status
 from order_integrity import capture_lot, audit_lot, pdf_pages
 
 
@@ -25,6 +25,7 @@ class IntegrityTests(unittest.TestCase):
             self.assertEqual(service.scan_orders(), {})
             page.assert_called_once()
         self.assertTrue(_pending_status("  PENDIENTE  DE ACEPTACION "))
+        self.assertTrue(_is_cancelled_status("Pedido cancelado"))
 
     def test_missing_original_detected_even_if_current_list_empty(self):
         lot = capture_lot(self.days, self.root)
