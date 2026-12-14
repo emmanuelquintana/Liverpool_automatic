@@ -945,7 +945,8 @@ class MainScreen(ctk.CTkFrame):
             "Confirmar envío",
             "Cecilia y Almacén U4U recibirán el PDF de pedidos y el manifiesto de cada fecha. "
             "Si rebasan el límite juntos, se enviarán por separado. Si un PDF rebasa el límite por sí solo, "
-            "el programa intentará comprimir su copia para el correo. Las guías unidas se copiarán a imprimir.\n\n"
+            "el programa intentará comprimir su copia para el correo. Las guías unidas se copiarán a imprimir. "
+            "Este botón no bloqueará el envío por faltantes de integridad; solo requiere que existan los PDFs.\n\n"
             f"Fechas: {', '.join(selected_dates)}\n\n¿Continuar?",
         ):
             return
@@ -954,7 +955,7 @@ class MainScreen(ctk.CTkFrame):
         self.controller.append_log(f"=== Enviando pedidos para: {', '.join(selected_dates)} ===")
 
         def _do():
-            result_holder[0] = self.vm.send_print_files_and_copy_guides(selected_dates)
+            result_holder[0] = self.vm.send_print_files_and_copy_guides(selected_dates, validate=False)
 
         def _after():
             result = result_holder[0]
@@ -1099,7 +1100,7 @@ class ReprocessScreen(ctk.CTkFrame):
 
         ctk.CTkLabel(
             self.header,
-            text="Reprocesar Lista Guardada (Sin Validar Estado)",
+            text="Reprocesar pedidos por día (aceptar pendientes / descargar aceptados)",
             font=("Roboto Medium", 18)
         ).pack(pady=10)
 
@@ -1114,14 +1115,14 @@ class ReprocessScreen(ctk.CTkFrame):
         self.btn_load_last.pack(side="left", padx=(0, 6))
 
         self.btn_load = ctk.CTkButton(
-            self.btns_frame, text="📂 Cargar JSON",
+            self.btns_frame, text="📂 Cargar JSON(s)",
             command=self.on_load_json,
             fg_color="#f39c12", hover_color="#e67e22"
         )
         self.btn_load.pack(side="left", padx=(0, 6))
 
         self.btn_run_reprocess = ctk.CTkButton(
-            self.btns_frame, text="Ejecutar Reproceso",
+            self.btns_frame, text="Reprocesar día",
             command=self.on_run_reprocess,
             fg_color="#e74c3c", hover_color="#c0392b"
         )
@@ -1255,17 +1256,21 @@ class ReprocessScreen(ctk.CTkFrame):
             show_error(self, "Error de carga", f"No se pudo cargar el archivo:\n{e}")
 
     def on_load_json(self):
-        filepath = filedialog.askopenfilename(
-            title="Seleccionar archivo JSON de pedidos",
+        filepaths = filedialog.askopenfilenames(
+            title="Seleccionar uno o más JSON de pedidos",
             filetypes=[("JSON Files", "*.json"), ("All Files", "*.*")]
         )
-        if not filepath:
+        if not filepaths:
             return
         try:
-            self.controller.append_log(f"Cargando pedidos de: {filepath}")
-            self.vm.load_orders_json(filepath)
+            self.controller.append_log(
+                f"Combinando {len(filepaths)} JSON de pedidos: "
+                + ", ".join(Path(path).name for path in filepaths)
+            )
+            self.vm.load_and_merge_orders_json(list(filepaths))
             self._refresh_dates()
-            show_success(self, "Carga exitosa", "Se han cargado los pedidos del archivo JSON.")
+            total = sum(len(batch.orders) for batch in self.vm.days.values())
+            show_success(self, "JSON combinados", f"{total} pedidos disponibles para reprocesar.")
         except Exception as e:
             show_error(self, "Error de carga", f"No se pudo cargar el archivo:\n{e}")
 

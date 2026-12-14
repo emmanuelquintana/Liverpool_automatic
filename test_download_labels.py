@@ -109,6 +109,22 @@ class DownloadLabelsTests(unittest.TestCase):
         vm._record_history.assert_called_once_with("download_labels", [self.batch.date])
         self.assertFalse(vm._cancel_event.is_set())
 
+    def test_send_email_can_skip_integrity_validation_explicitly(self):
+        vm = LiverpoolViewModel(self.config)
+        vm._ensure_lot = Mock()
+        vm.export_manifests = Mock()
+        vm.validate_integrity = Mock()
+        vm.service = Mock()
+        vm.service.send_print_files_and_copy_guides.return_value = {
+            "sent": 1, "copied": 1, "manifests_attached": 1, "recipients": ()
+        }
+
+        result = vm.send_print_files_and_copy_guides([self.batch.date], validate=False)
+
+        self.assertEqual(result["sent"], 1)
+        vm.validate_integrity.assert_not_called()
+        vm.service.send_print_files_and_copy_guides.assert_called_once_with([self.batch.date])
+
     def test_viewmodel_requires_loaded_orders(self):
         vm = LiverpoolViewModel(self.config)
         vm.service = Mock()
