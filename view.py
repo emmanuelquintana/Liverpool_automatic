@@ -306,6 +306,10 @@ class MainScreen(ctk.CTkFrame):
             self.actions_frame, text="Subir manifiesto al portal",
             command=self.on_manifest_upload_click, **btn_params)
         self.btn_manifest_upload.pack(fill="x", padx=20, pady=5)
+        self.btn_integrity = ctk.CTkButton(
+            self.actions_frame, text="Validar integridad de pedidos",
+            command=self.on_integrity_click, **btn_params)
+        self.btn_integrity.pack(fill="x", padx=20, pady=5)
 
         # ── Progreso + Cancelar ──────────────────────────────────────────
         prog_outer = ctk.CTkFrame(self.actions_frame, fg_color="transparent")
@@ -344,7 +348,7 @@ class MainScreen(ctk.CTkFrame):
             self.btn_scan, self.btn_process, self.btn_accept, self.btn_download,
             self.btn_auto_2_3, self.btn_merge, self.btn_send_print, self.btn_missing_guides,
             self.btn_load_shipments_json, self.btn_sync_shipments, self.btn_upload_portal,
-            self.btn_manifest, self.btn_manifest_upload,
+            self.btn_manifest, self.btn_manifest_upload, self.btn_integrity,
             self.btn_scan_old, self.btn_process_old,
         ]
 
@@ -575,6 +579,16 @@ class MainScreen(ctk.CTkFrame):
         self.vm.load_orders_json(_AUTO_SAVE_BACKUP)
         self.refresh_dates_checkboxes()
         self.controller.append_log("Lista anterior recuperada. Verifica el estado actual de los pedidos.")
+
+    def on_integrity_click(self):
+        dates = self._get_selected_dates()
+        if not dates:
+            show_warning(self, "Sin fechas", "Selecciona las fechas para validar.")
+            return
+        def done():
+            show_success(self, "Integridad validada", "Todos los pedidos seleccionados superaron la conciliación. Consulta el registro.")
+        self.vm._reset_cancel()
+        self._run_action(self.vm.validate_integrity, dates, post_ui=done)
 
     def on_process_click(self):
         selected_dates = self._get_selected_dates()

@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Dict, List, Callable, Optional
 
 from models import AppConfig, DayBatch
+from order_integrity import capture_lot, audit_lot
 from services import LiverpoolService
 
 # Rutas absolutas junto al script
@@ -15,6 +16,7 @@ class LiverpoolViewModel:
     def __init__(self, config: AppConfig):
         self.config = config
         self.days: Dict[str, DayBatch] = {}
+        self._lot = None
         self._log_callback: Optional[Callable[[str], None]] = None
         self._progress_callback: Optional[Callable[[int, int, str], None]] = None
         self._cancel_event = threading.Event()
@@ -87,8 +89,23 @@ class LiverpoolViewModel:
                 shutil.copy2(previous, _AUTO_SAVE_BACKUP)
         self.service.save_orders_to_json(scanned, AUTO_SAVE_PATH)
         self.days = scanned
+        self._lot = None
         total = sum(len(b.orders) for b in self.days.values())
         self._record_history("scan", list(self.days.keys()), {"total": total})
+
+    def _ensure_lot(self):
+        if self._lot is None:
+            self._lot = capture_lot(self.days, self.config.base_dir)
+        return self._lot
+
+    def validate_integrity(self, selected_dates, stage="complete"):
+        report = audit_lot(self._ensure_lot(), self.days, selected_dates, self.config.base_dir, stage)
+        self._log_proxy(f"[INTEGRIDAD] {report['complete']}/{report['total']} pedidos completos ({stage}). Reporte: {report['path']}")
+        for entry in report["issues"]:
+            self._log_proxy(f"[FALTANTE] {entry['date']} {entry['order']}: {entry['reason']}")
+        if self._cancel_event.is_set() or report["issues"]:
+            raise RuntimeError(f"Lote incompleto: {report['complete']}/{report['total']} pedidos correctos. Consulta Registro y {report['path']}")
+        return report
 
     def get_dates_summary(self):
         return sorted(
@@ -98,11 +115,12 @@ class LiverpoolViewModel:
 
     def process_details_dry_run(self, selected_dates: List[str]):
         self._reset_cancel()
-        self.service.process_details_dry_run(self.days, selected_dates)
+        self._ensure_lot()
         try:
+            self.service.process_details_dry_run(self.days, selected_dates)
+        finally:
             self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
-        except Exception:
-            pass
+        self.validate_integrity(selected_dates, "details")
         stats = self.get_batch_stats(selected_dates)
         self._record_history("process_dry_run", selected_dates, stats)
 
@@ -121,19 +139,27 @@ class LiverpoolViewModel:
         if not self.days:
             raise RuntimeError("Primero ejecuta el escaneo de órdenes (Fase 1).")
         self._reset_cancel()
-        self.service.accept_and_download_labels(self.days, selected_dates)
-        self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
+        self._ensure_lot()
+        try:
+            self.service.accept_and_download_labels(self.days, selected_dates)
+        finally:
+            self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
         stats = self.get_batch_stats(selected_dates)
         self._record_history("accept_download", selected_dates, stats)
         self.export_manifests(selected_dates)
+        self.validate_integrity(selected_dates, "complete")
 
     def download_labels(self, selected_dates: List[str]):
         if not self.days:
             raise RuntimeError("Primero carga la lista de pedidos guardada o ejecuta el escaneo.")
         self._reset_cancel()
-        self.service.accept_and_download_labels(self.days, selected_dates, accept_orders=False)
-        self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
+        self._ensure_lot()
+        try:
+            self.service.accept_and_download_labels(self.days, selected_dates, accept_orders=False)
+        finally:
+            self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
         self._record_history("download_labels", selected_dates)
+        self.validate_integrity(selected_dates, "guides")
 
     def upload_to_portal(self, selected_dates: List[str]) -> dict:
         if not self.days:
@@ -169,12 +195,19 @@ class LiverpoolViewModel:
         return upload_manifest_rows(rows)
 
     def merge_labels(self, selected_dates):
+        self._ensure_lot()
         self.service.merge_labels_for_dates(self.days, selected_dates)
+        self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
+        self.validate_integrity(selected_dates, "guides")
         self._record_history("merge_labels", selected_dates)
 
     def send_print_files_and_copy_guides(self, selected_dates: List[str]) -> dict:
+        self._ensure_lot()
         self.export_manifests(selected_dates)
+        self.validate_integrity(selected_dates, "complete")
         result = self.service.send_print_files_and_copy_guides(selected_dates)
+        if result.get("sent") != len(selected_dates) or result.get("copied") != len(selected_dates) or result.get("manifests_attached") != len(selected_dates):
+            raise RuntimeError(f"Envío/copia incompletos: {result}")
         self._record_history("send_print_files", selected_dates, result)
         return result
 
@@ -185,6 +218,7 @@ class LiverpoolViewModel:
         start_str = (today - timedelta(days=5)).strftime("%Y-%m-%d")
         end_str = (today - timedelta(days=1)).strftime("%Y-%m-%d")
         self.days = self.service.scan_orders_in_range(start_str, end_str)
+        self._lot = None
         self._record_history("scan_old", list(self.days.keys()))
         return f"{start_str} al {end_str}"
 
@@ -199,6 +233,7 @@ class LiverpoolViewModel:
 
     def load_orders_json(self, filepath: str):
         self.days = self.service.load_orders_from_json(filepath)
+        self._lot = None
 
     def reprocess_orders_json(self, selected_dates: List[str]):
         self._reset_cancel()

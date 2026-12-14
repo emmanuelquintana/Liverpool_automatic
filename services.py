@@ -50,6 +50,13 @@ def _pending_status(value):
     return _normalize_status(PENDING_TEXT) in _normalize_status(value)
 
 
+def _accepted_status(value):
+    value = _normalize_status(value)
+    return not _pending_status(value) and any(value == s or value.startswith(s + " ")
+        for s in ("aceptado", "pedido aceptado", "pendiente de envio", "listo para envio",
+                  "listo para enviar", "enviado", "pedido enviado", "entregado"))
+
+
 def _is_sent_status(status: str) -> bool:
     return "enviado" in (status or "").casefold()
 
@@ -648,7 +655,7 @@ class LiverpoolService:
 
                         # Validar que el ID de detalle coincide con el de la tabla
                         detail_order_id = self._get_order_id_from_detail(driver)
-                        if detail_order_id and detail_order_id != order.order_id:
+                        if detail_order_id != order.order_id:
                             self.log(
                                 f"  [WARN] ID detalle ({detail_order_id}) "
                                 f"!= listado ({order.order_id}). "
@@ -695,7 +702,9 @@ class LiverpoolService:
                         # Screenshots por ítem
                         self._take_item_screenshots(driver, order, day_dir)
 
-                        order.status = "ok"
+                        order.status = "ok" if order.items and all(
+                            item.qty > 0 and item.screenshot_path and item.screenshot_path.is_file()
+                            for item in order.items) else "error_incomplete_details"
 
                     except Exception as e:
                         self.log(f"  [ERROR] Procesando pedido {order.order_id}: {e}")
@@ -999,11 +1008,12 @@ class LiverpoolService:
         """
         try:
             data = {date: batch.to_dict() for date, batch in days.items()}
-            with open(filepath, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=4, ensure_ascii=False)
+            from order_integrity import atomic_json
+            atomic_json(Path(filepath), data)
             self.log(f"Lista de pedidos guardada en: {filepath}")
         except Exception as e:
             self.log(f"[ERROR] No se pudo guardar JSON: {e}")
+            raise
 
     def load_orders_from_json(self, filepath: str) -> Dict[str, DayBatch]:
         """
@@ -1054,7 +1064,7 @@ class LiverpoolService:
             
             # Reintentar guías faltantes antes de unir
             # Nota: Esto abrirá navegador si hay faltantes
-            self._retry_missing_guides(batch, day_dir, driver=None)
+            self._retry_missing_guides(batch, day_dir, driver=None, accept_orders=False)
             
             self._merge_labels_for_day(batch, day_dir, phase_label="F3")
 
@@ -1082,7 +1092,8 @@ class LiverpoolService:
         missing_orders = []
         for order in batch.orders:
             pdf_path = guides_dir / f"{order.order_id}.pdf"
-            if not pdf_path.exists():
+            from order_integrity import pdf_pages
+            if pdf_pages(pdf_path) < max(1, len({s.tracking_number for s in order.shipments if valid_tracking_number(s.tracking_number)})):
                 missing_orders.append(order)
 
         if not missing_orders:
@@ -1461,6 +1472,7 @@ class LiverpoolService:
             )
             return
 
+        from order_integrity import pdf_pages
         merger = PdfMerger()
         added_any = False
         missing_orders: List[str] = []
@@ -1468,7 +1480,7 @@ class LiverpoolService:
         # Recorremos todos los pedidos del día
         for order in batch.orders:
             pdf_path = guides_dir / f"{order.order_id}.pdf"
-            if pdf_path.exists():
+            if pdf_pages(pdf_path) > 0:
                 try:
                     merger.append(str(pdf_path))
                     added_any = True
@@ -1476,6 +1488,7 @@ class LiverpoolService:
                         f"  [INFO {phase_label}] Añadiendo guía al PDF unificado: {pdf_path.name}"
                     )
                 except Exception as e:
+                    missing_orders.append(order.order_id)
                     self.log(
                         f"  [WARN {phase_label}] No se pudo añadir {pdf_path.name} al unificado: {e}"
                     )
@@ -1535,6 +1548,7 @@ class LiverpoolService:
                     f"  [WARN {phase_label}] No se pudo escribir Excel de guías faltantes: {e}"
                 )
         else:
+            (day_dir / f"GUIAS_FALTANTES_{batch.date}.xlsx").unlink(missing_ok=True)
             self.log(f"  [INFO {phase_label}] No hay pedidos sin PDF de guía en este día.")
 
     def _accept_and_download_for_order(
@@ -1556,42 +1570,18 @@ class LiverpoolService:
             )
         )
 
-        # Intentar localizar el chip 'Pendiente de aceptación' (solo informativo)
-        chip_xpath = (
-            "//span[contains(@class,'MuiChip-label') "
-            "and contains(normalize-space(.),'Pendiente de aceptación')]"
-        )
-        chip_present = False
-        try:
-            wait.until(EC.presence_of_element_located((By.XPATH, chip_xpath)))
-            chip_present = True
-            self.log("  [INFO F2] Chip 'Pendiente de aceptación' visible.")
-        except TimeoutException:
-            self.log(
-                "  [INFO F2] Chip 'Pendiente de aceptación' NO se vio con timeout; "
-                "se intentará usar el botón 'Aceptar'."
-            )
+        if self._get_order_id_from_detail(driver) != order.order_id:
+            raise RuntimeError(f"ID de detalle incorrecto para {order.order_id}")
 
-        # Buscar botón 'Aceptar' (si no está, asumimos que ya se aceptó)
+        def read_state(browser):
+            states = [chip.text.strip() for chip in browser.find_elements(By.XPATH, "//span[contains(@class,'MuiChip-label')]")]
+            return next((state for state in states if _pending_status(state)),
+                        next((state for state in states if _accepted_status(state)), False))
+
+        order.estado = wait.until(read_state, message="Estado del pedido no reconocido")
         accept_btn = None
-        try:
-            accept_btn = wait.until(
-                EC.presence_of_element_located((By.ID, "btn_order_accept"))
-            )
-        except TimeoutException:
-            self.log(
-                "  [INFO F2] No se encontró botón 'Aceptar' (btn_order_accept); "
-                "se asume pedido ya aceptado y se pasa directo a 'Documentos'."
-            )
-
-        # Si no hay ni chip ni botón, asumimos que está en otro estado (ej. Pendiente de envío)
-        # y continuamos para intentar descargar la guía.
-        if not chip_present and accept_btn is None:
-            self.log(
-                "  [INFO F2] No hay chip 'Pendiente' ni botón 'Aceptar'. "
-                "Se asume 'Pendiente de envío' y se continúa a Documentos."
-            )
-            # No hacemos return, dejamos que siga
+        if _pending_status(order.estado):
+            accept_btn = wait.until(EC.element_to_be_clickable((By.ID, "btn_order_accept")))
 
         # Si hay botón, intentamos aceptar
         if accept_btn is not None:
@@ -1628,6 +1618,8 @@ class LiverpoolService:
             except Exception as e:
                 self.log(f"  [WARN F2] Error al intentar aceptar el pedido: {e}")
 
+        order.estado = wait.until(lambda browser: (state if _accepted_status(state := read_state(browser)) else False),
+                                  message=f"No se confirmó aceptación del pedido {order.order_id}")
         self._capture_shipments_from_shipping_tab(driver, order)
 
         # Abrir pestaña 'Documentos'
