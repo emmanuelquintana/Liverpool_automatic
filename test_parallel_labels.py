@@ -40,7 +40,7 @@ class ParallelLabelsTests(unittest.TestCase):
     def exercise(self, accept_orders, fail_start=(), retry_order=None, cancel=False):
         test = self
         lock = Lock()
-        both_processing = Barrier(2) if not fail_start else None
+        both_processing = Barrier(3) if not fail_start else None
         failed_start = Event()
         attempts, configs, closed, merged = [], {}, [], []
         original_merge = LiverpoolService._merge_labels_for_day
@@ -104,7 +104,7 @@ class ParallelLabelsTests(unittest.TestCase):
             return download(worker, **kwargs)
 
         def merge(worker, batch, day_dir, phase_label):
-            self.assertEqual(set(closed), {1, 2} - set(fail_start))
+            self.assertEqual(set(closed), {1, 2, 3} - set(fail_start))
             merged.append(batch.date)
             original_merge(worker, batch, day_dir, phase_label)
 
@@ -126,13 +126,13 @@ class ParallelLabelsTests(unittest.TestCase):
                 attempts, configs, closed, merged = self.exercise(accept_orders)
                 self.assertEqual(Counter(oid for oid, _ in attempts), Counter(
                     order.order_id for batch in self.days.values() for order in batch.orders))
-                self.assertEqual({number for _, number in attempts}, {1, 2})
+                self.assertEqual({number for _, number in attempts}, {1, 2, 3})
                 self.assertNotEqual(configs[1].download_dir, configs[2].download_dir)
                 self.assertNotEqual(configs[1].edge_user_data_dir, configs[2].edge_user_data_dir)
                 self.assertEqual(configs[1].edge_user_data_dir, self.config.edge_user_data_dir)
                 self.assertIsNone(self.config.download_dir)
                 self.assertEqual(self.progress, [(index, 11) for index in range(1, 12)])
-                self.assertEqual(Counter(closed), Counter([1, 2]))
+                self.assertEqual(Counter(closed), Counter([1, 2, 3]))
                 self.assertEqual(merged, list(self.days))
                 for date, batch in self.days.items():
                     with (self.base / date / f"GUIAS_{date}.pdf").open("rb") as stream:
@@ -149,18 +149,18 @@ class ParallelLabelsTests(unittest.TestCase):
     def test_one_browser_failure_leaves_entire_queue_to_the_other(self):
         attempts, _, closed, _ = self.exercise(False, fail_start=(2,))
         self.assertEqual(len(attempts), 11)
-        self.assertEqual({number for _, number in attempts}, {1})
-        self.assertEqual(closed, [1])
+        self.assertEqual({number for _, number in attempts}, {1, 3})
+        self.assertEqual(set(closed), {1, 3})
 
     def test_no_browser_ready_reports_unprocessed_orders(self):
         with self.assertRaisesRegex(RuntimeError, "11 pedidos sin procesar"):
-            self.exercise(False, fail_start=(1, 2))
+            self.exercise(False, fail_start=(1, 2, 3))
 
     def test_cancellation_stops_queue_and_retries_and_closes_both(self):
         attempts, _, closed, _ = self.exercise(False, cancel=True)
-        self.assertEqual(len(attempts), 2)
-        self.assertEqual(len(set(oid for oid, _ in attempts)), 2)
-        self.assertEqual(set(closed), {1, 2})
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len(set(oid for oid, _ in attempts)), 3)
+        self.assertEqual(set(closed), {1, 2, 3})
 
     def test_ten_orders_keep_single_browser(self):
         self.days["2026-10-29"].orders.pop()

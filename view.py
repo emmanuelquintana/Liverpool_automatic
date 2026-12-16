@@ -268,12 +268,12 @@ class MainScreen(ctk.CTkFrame):
         self.btn_scan.pack(fill="x", padx=20, pady=(10, 5))
 
         self.btn_process = ctk.CTkButton(
-            self.actions_frame, text="2) Procesar Detalles",
+            self.actions_frame, text="2) Procesar Detalles (3 navegadores)",
             command=self.on_process_click, fg_color="#3498db", hover_color="#2980b9", **btn_params)
         self.btn_process.pack(fill="x", padx=20, pady=5)
 
         self.btn_accept = ctk.CTkButton(
-            self.actions_frame, text="3) Aceptar y Descargar Guías",
+            self.actions_frame, text="3) Aceptar y Descargar Guías (3 navegadores)",
             command=self.on_accept_click, fg_color="#e67e22", hover_color="#d35400", **btn_params)
         self.btn_accept.pack(fill="x", padx=20, pady=5)
 
@@ -283,7 +283,7 @@ class MainScreen(ctk.CTkFrame):
         self.btn_download.pack(fill="x", padx=20, pady=5)
 
         self.btn_auto_2_3 = ctk.CTkButton(
-            self.actions_frame, text="2+3) Auto Procesar y Aceptar",
+            self.actions_frame, text="2+3) Procesar + Aceptar + Descargar (3 navegadores)",
             command=self.on_auto_process_accept_click, fg_color="#D35400", hover_color="#A04000", **btn_params)
         self.btn_auto_2_3.pack(fill="x", padx=20, pady=5)
 

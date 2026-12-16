@@ -761,6 +761,12 @@ class LiverpoolService:
             self.log("No hay fechas seleccionadas.")
             return
 
+        total_selected = sum(
+            len(days.get(date).orders) for date in selected_dates if days.get(date)
+        )
+        if total_selected > 10:
+            return self._process_details_parallel(days, selected_dates, total_selected)
+
         driver = self._init_driver()
         wait = WebDriverWait(driver, self._timeout)
 
@@ -787,15 +793,7 @@ class LiverpoolService:
                         # Ir al detalle del pedido
                         driver.get(order.url)
                         self._check_and_handle_login(driver)
-                        wait.until(
-                            EC.presence_of_element_located(
-                                (
-                                    By.XPATH,
-                                    "//h4[contains(normalize-space(.),'Pedido n.')]",
-                                )
-                            )
-                        )
-
+                        self._wait_for_expected_detail(driver, wait, order.order_id)
                         self._capture_order_details_with_retries(driver, order, day_dir)
                         order.status = "ok"
 
@@ -808,6 +806,92 @@ class LiverpoolService:
 
         finally:
             driver.quit()
+
+    def _process_details_parallel(self, days, selected_dates, total_orders):
+        """Procesa capturas con hasta tres sesiones aisladas de Edge."""
+        jobs = Queue()
+        for date in selected_dates:
+            for order in days.get(date, DayBatch(date)).orders:
+                jobs.put((date, order))
+
+        worker_count = min(3, total_orders)
+        download_root = self.config.base_dir / ".parallel-details" / uuid4().hex
+        startup_lock, progress_lock = Lock(), Lock()
+        completed = 0
+        self.log(
+            f"[PARALELO DETALLES] {total_orders} pedidos: "
+            f"se usarán {worker_count} navegadores."
+        )
+
+        def run_worker(number):
+            nonlocal completed
+            profile = self.config.edge_user_data_dir
+            if profile and number > 1:
+                profile = Path(str(profile) + f"-details-worker-{number}")
+            worker = LiverpoolService(
+                replace(self.config, edge_user_data_dir=profile,
+                        download_dir=download_root / f"browser-{number}"),
+                input_callback=self.input_callback, cancel_event=self.cancel_event,
+            )
+            worker.log = lambda message: self.log(f"[Detalles navegador {number}] {message}")
+            driver = None
+            try:
+                with startup_lock:
+                    if self._is_cancelled() or jobs.empty():
+                        return
+                    driver = worker._init_driver()
+                    date, first_order = jobs.queue[0]
+                    driver.get(first_order.url)
+                    worker._check_and_handle_login(driver)
+                    WebDriverWait(driver, worker._timeout).until(
+                        EC.presence_of_element_located(
+                            (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
+                        )
+                    )
+
+                wait = WebDriverWait(driver, worker._timeout)
+                while not worker._is_cancelled():
+                    try:
+                        date, order = jobs.get_nowait()
+                    except Empty:
+                        break
+                    day_dir = self.config.base_dir / date
+                    day_dir.mkdir(parents=True, exist_ok=True)
+                    worker.log(f"[{date}] Procesando detalle {order.order_id}")
+                    try:
+                        driver.get(order.url)
+                        worker._wait_for_expected_detail(driver, wait, order.order_id)
+                        worker._capture_order_details_with_retries(driver, order, day_dir)
+                        order.status = "ok"
+                    except Exception as error:
+                        order.status = "error_incomplete_details"
+                        worker.log(f"  [ERROR] Detalle {order.order_id}: {error}")
+                    finally:
+                        with progress_lock:
+                            completed += 1
+                            self._notify_progress(completed, total_orders, f"Navegador {number}: {order.order_id}")
+            finally:
+                if driver is not None:
+                    worker._cleanup_driver(driver)
+
+        errors = []
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(run_worker, number) for number in range(1, worker_count + 1)]
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as error:
+                    errors.append(error)
+                    self.log(f"[WARN PARALELO DETALLES] Un navegador falló: {error}")
+
+        for date in selected_dates:
+            batch = days.get(date)
+            if batch:
+                self._generate_outputs_for_day(batch, self.config.base_dir / date)
+        if not self._is_cancelled() and (not jobs.empty() or completed < total_orders):
+            raise RuntimeError(
+                f"Quedaron {total_orders - completed} pedidos sin procesar en detalles."
+            ) from (errors[0] if errors else None)
 
     # ---------- FASE 2: Aceptar pedidos + descargar etiquetas ----------
 
@@ -931,13 +1015,14 @@ class LiverpoolService:
         download_root = self.config.base_dir / ".parallel-downloads" / uuid4().hex
         startup_lock, progress_lock = Lock(), Lock()
         completed = 0
-        self.log(f"[PARALELO] {total} pedidos: se usarán 2 navegadores con descargas separadas.")
+        worker_count = min(3, total)
+        self.log(f"[PARALELO] {total} pedidos: se usarán {worker_count} navegadores con descargas separadas.")
 
         def run_browser(number):
             nonlocal completed
             profile = self.config.edge_user_data_dir
-            if number == 2 and profile:
-                profile = Path(str(profile) + "-worker-2")
+            if number > 1 and profile:
+                profile = Path(str(profile) + f"-worker-{number}")
             worker = LiverpoolService(
                 replace(self.config, edge_user_data_dir=profile,
                         download_dir=download_root / f"browser-{number}"),
@@ -989,8 +1074,8 @@ class LiverpoolService:
                     worker._cleanup_driver(driver)
 
         errors = []
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(run_browser, number) for number in (1, 2)]
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(run_browser, number) for number in range(1, worker_count + 1)]
             for future in futures:
                 try:
                     future.result()
