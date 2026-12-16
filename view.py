@@ -369,7 +369,7 @@ class MainScreen(ctk.CTkFrame):
         ]
         self._order_date_buttons = (
             self.btn_process, self.btn_accept, self.btn_download, self.btn_auto_2_3,
-            self.btn_merge, self.btn_send_print, self.btn_merge_days_pdf, self.btn_sync_shipments,
+            self.btn_merge, self.btn_send_print, self.btn_sync_shipments,
             self.btn_upload_portal, self.btn_manifest, self.btn_process_old,
         )
 
@@ -540,6 +540,10 @@ class MainScreen(ctk.CTkFrame):
 
     def _get_selected_dates(self) -> list:
         return [d for d, var in self.selected_dates_vars.items() if var.get()]
+
+    def _get_pdf_merge_dates(self) -> list:
+        variables = self.folder_dates_vars if self.folder_email_days is not None else self.selected_dates_vars
+        return [d for d, var in variables.items() if var.get()]
 
     def show_order_dates(self):
         selected = self._get_selected_dates()
@@ -978,7 +982,7 @@ class MainScreen(ctk.CTkFrame):
         self._run_action(_do, post_ui=_after)
 
     def on_merge_days_pdf_click(self):
-        selected_dates = self._get_selected_dates()
+        selected_dates = self._get_pdf_merge_dates()
         if not selected_dates:
             show_warning(self, "Sin fechas", "Selecciona los días que quieres fusionar.")
             return
