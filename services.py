@@ -1416,8 +1416,8 @@ class LiverpoolService:
         Workflow de ejecución para 'Procesar Antiguos':
         Recorre cada fecha seleccionada y procesa sus pedidos:
            - Toma screenshots (detalle).
-           - NO acepta pedidos.
-           - Descarga guía (entra a documentos y baja).
+           - Si sigue pendiente, acepta el pedido y confirma el cambio de estado.
+           - Si ya estaba aceptado, entra directamente a Documentos y descarga la guía.
         3. Genera excels, pdfs y merge de guías.
         """
         if not selected_dates:
@@ -1464,7 +1464,9 @@ class LiverpoolService:
                     completed += 1
                     self._notify_progress(completed, total_orders, f"Antiguo {order.order_id}")
                     self._process_old_order(driver, wait, order, day_dir, download_dir)
-                self._retry_missing_guides(batch, day_dir, driver, accept_orders=False)
+                # Si una guía faltó, el reintento también debe aceptar el
+                # pedido si Liverpool todavía lo muestra pendiente.
+                self._retry_missing_guides(batch, day_dir, driver, accept_orders=True)
                 self._generate_outputs_for_day(batch, day_dir)
                 self._merge_labels_for_day(batch, day_dir, phase_label="OldOrders")
                 self.log(f"=== Fin proceso antiguos para {date} ===")
@@ -1472,7 +1474,10 @@ class LiverpoolService:
             self._cleanup_driver(driver)
 
     def _process_old_order(self, driver, wait, order, day_dir, download_dir):
-        self.log(f"[{order.fecha_clave}] Procesando antiguo {order.order_id}")
+        self.log(
+            f"[{order.fecha_clave}] Procesando atrasado {order.order_id}: "
+            "capturas + aceptar si sigue pendiente + guía"
+        )
         try:
             driver.get(order.url)
             wait.until(EC.presence_of_element_located(
@@ -1485,9 +1490,17 @@ class LiverpoolService:
             except Exception as error:
                 self.log(f"  [WARN] No se pudieron tomar screenshots: {error}")
                 order.status = "error_screenshots"
-            # Capturar rastreos para que el manifiesto final tenga sus datos.
-            self._capture_shipments_from_shipping_tab(driver, order)
-            self._download_guide_only(driver, wait, order, day_dir, download_dir)
+
+            # Reabrir el detalle mediante el flujo normal de aceptación. Ese
+            # flujo imprime el estado antes/después, espera el botón tardío,
+            # reintenta si continúa pendiente y solo después entra a Documentos.
+            self.log(
+                f"  [INFO Old] Iniciando aceptación/descarga para {order.order_id}; "
+                "no se abrirá Envío antes de confirmar aceptación."
+            )
+            self._process_label_for_order(
+                driver, wait, order, day_dir, download_dir, accept_orders=True
+            )
         except Exception as error:
             self.log(f"  [ERROR] Falló proceso antiguo para {order.order_id}: {error}")
 
@@ -1546,7 +1559,7 @@ class LiverpoolService:
 
                 for date, batch in assigned.items():
                     worker._retry_missing_guides(
-                        batch, self.config.base_dir / date, driver, accept_orders=False
+                        batch, self.config.base_dir / date, driver, accept_orders=True
                     )
                 assigned_by_worker[number] = assigned
             finally:
@@ -1763,7 +1776,34 @@ class LiverpoolService:
             return next((state for state in states if _pending_status(state)),
                         next((state for state in states if _accepted_status(state)), False))
 
+        def log_acceptance_snapshot(browser, label):
+            try:
+                chips = [
+                    chip.text.strip()
+                    for chip in browser.find_elements(By.XPATH, "//span[contains(@class,'MuiChip-label')]")
+                    if chip.text.strip()
+                ]
+                alerts = [
+                    alert.text.strip()
+                    for alert in browser.find_elements(By.XPATH, "//*[@role='alert']")
+                    if alert.text.strip()
+                ]
+                buttons = browser.find_elements(By.ID, "btn_order_accept")
+                button_state = "ausente"
+                if buttons:
+                    button_state = "visible=" + str(buttons[0].is_displayed()) + ", habilitado=" + str(buttons[0].is_enabled())
+                self.log(
+                    f"  [TRACE ACEPTACIÓN] {order.order_id} {label}: "
+                    f"chips={chips!r}; alertas={alerts!r}; boton={button_state}"
+                )
+            except Exception as snapshot_error:
+                self.log(
+                    f"  [TRACE ACEPTACIÓN] {order.order_id} {label}: "
+                    f"no se pudo leer el estado visual: {snapshot_error}"
+                )
+
         order.estado = wait.until(read_state, message="Estado del pedido no reconocido")
+        log_acceptance_snapshot(driver, f"estado inicial={order.estado!r}")
         # No esperes el botón aquí: en pedidos lentos aparece después del chip
         # de estado. La espera forma parte del ciclo de reintentos de abajo.
         accept_btn = _pending_status(order.estado)
@@ -1794,6 +1834,7 @@ class LiverpoolService:
                         f"  [INFO F2] Click en botón 'Aceptar' "
                         f"(intento {attempt}/3)."
                     )
+                    log_acceptance_snapshot(driver, f"después del clic {attempt}/3")
 
                     # Algunas versiones muestran una confirmación; el aviso
                     # compartido por el usuario no es ese diálogo.
@@ -1822,6 +1863,7 @@ class LiverpoolService:
                         accepted_state,
                         message=f"No se confirmó aceptación del pedido {order.order_id}",
                     )
+                    log_acceptance_snapshot(driver, f"aceptación confirmada={order.estado!r}")
                     accepted = True
                     break
                 except Exception as error:
@@ -1844,11 +1886,23 @@ class LiverpoolService:
                     f"después de 3 intentos: {last_error}"
                 )
         else:
+            self.log(
+                f"  [TRACE ACEPTACIÓN] {order.order_id}: no hay botón porque el estado "
+                f"ya es {order.estado!r}; se continuará a Envío/Documentos."
+            )
             order.estado = wait.until(
                 lambda browser: (state if _accepted_status(state := read_state(browser)) else False),
                 message=f"No se confirmó aceptación del pedido {order.order_id}",
             )
+        self.log(
+            f"  [TRACE ACEPTACIÓN] {order.order_id}: aceptación verificada como "
+            f"{order.estado!r}; ahora se abrirá Envío para leer rastreos."
+        )
         self._capture_shipments_from_shipping_tab(driver, order)
+        self.log(
+            f"  [TRACE ACEPTACIÓN] {order.order_id}: terminó Envío; "
+            "ahora se abrirá Documentos para descargar la guía."
+        )
 
         # Abrir pestaña 'Documentos'
         try:
