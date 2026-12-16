@@ -1768,43 +1768,86 @@ class LiverpoolService:
         if _pending_status(order.estado):
             accept_btn = wait.until(EC.element_to_be_clickable((By.ID, "btn_order_accept")))
 
-        # Si hay botón, intentamos aceptar
         if accept_btn is not None:
-            try:
-                driver.execute_script(
-                    "arguments[0].scrollIntoView({block:'center'});", accept_btn
-                )
-                time.sleep(0.3)
-                driver.execute_script("arguments[0].click();", accept_btn)
-                self.log("  [INFO F2] Click en botón 'Aceptar' (id=btn_order_accept).")
-
-                # Si aparece un diálogo de confirmación, tratar de confirmarlo
+            # El aviso de precios/cantidades/plazo/envío es informativo y queda
+            # dentro de la página; no debe tratarse como una confirmación modal.
+            # Aun así, el portal puede tardar en cambiar el chip de estado o
+            # mostrar un diálogo adicional. Reintentamos la aceptación solo
+            # mientras el pedido siga pendiente y nunca continuamos a guías sin
+            # comprobar que el estado cambió realmente.
+            accepted_state = lambda browser: (
+                state if _accepted_status(state := read_state(browser)) else False
+            )
+            accepted = False
+            last_error = None
+            for attempt in range(1, 4):
                 try:
-                    confirm_btn = WebDriverWait(driver, 2).until(
-                        EC.element_to_be_clickable(
-                            (
-                                By.XPATH,
-                                "//button[.//span[contains(normalize-space(.),'Aceptar pedido')]]",
+                    accept_btn = WebDriverWait(driver, self._timeout).until(
+                        EC.element_to_be_clickable((By.ID, "btn_order_accept"))
+                    )
+                    driver.execute_script(
+                        "arguments[0].scrollIntoView({block:'center'});", accept_btn
+                    )
+                    time.sleep(0.3)
+                    driver.execute_script("arguments[0].click();", accept_btn)
+                    self.log(
+                        f"  [INFO F2] Click en botón 'Aceptar' "
+                        f"(intento {attempt}/3)."
+                    )
+
+                    # Algunas versiones muestran una confirmación; el aviso
+                    # compartido por el usuario no es ese diálogo.
+                    try:
+                        confirm_btn = WebDriverWait(driver, 1.5).until(
+                            EC.element_to_be_clickable(
+                                (
+                                    By.XPATH,
+                                    "//*[@role='dialog']//button["
+                                    "contains(translate(normalize-space(.),"
+                                    "'ABCDEFGHIJKLMNOPQRSTUVWXYZÁÉÍÓÚ',"
+                                    "'abcdefghijklmnopqrstuvwxyzáéíóú'), 'aceptar') "
+                                    "or contains(translate(normalize-space(.),"
+                                    "'ABCDEFGHIJKLMNOPQRSTUVWXYZÁÉÍÓÚ',"
+                                    "'abcdefghijklmnopqrstuvwxyzáéíóú'), 'confirmar')]",
+                                )
                             )
                         )
+                        driver.execute_script("arguments[0].click();", confirm_btn)
+                        self.log("  [INFO F2] Confirmación de aceptación seleccionada.")
+                    except TimeoutException:
+                        pass
+
+                    self.log("  [INFO F2] Esperando aceptación confirmada...")
+                    order.estado = WebDriverWait(driver, self._timeout).until(
+                        accepted_state,
+                        message=f"No se confirmó aceptación del pedido {order.order_id}",
                     )
-                    driver.execute_script("arguments[0].click();", confirm_btn)
-                    self.log("  [INFO F2] Click en botón de confirmación 'Aceptar pedido'.")
-                except TimeoutException:
-                    # Puede que no haya confirmación y se acepte directo
+                    accepted = True
+                    break
+                except Exception as error:
+                    last_error = error
                     self.log(
-                        "  [INFO F2] No se encontró botón de confirmación 'Aceptar pedido'; "
-                        "probablemente no hay diálogo."
+                        f"  [WARN F2] El pedido sigue pendiente tras intento "
+                        f"{attempt}/3: {error}"
                     )
+                    if attempt < 3:
+                        driver.refresh()
+                        wait.until(
+                            EC.presence_of_element_located(
+                                (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
+                            )
+                        )
 
-                self.log("  [INFO F2] Esperando a que se procese el pedido...")
-                time.sleep(10)
-
-            except Exception as e:
-                self.log(f"  [WARN F2] Error al intentar aceptar el pedido: {e}")
-
-        order.estado = wait.until(lambda browser: (state if _accepted_status(state := read_state(browser)) else False),
-                                  message=f"No se confirmó aceptación del pedido {order.order_id}")
+            if not accepted:
+                raise RuntimeError(
+                    f"No se confirmó aceptación del pedido {order.order_id} "
+                    f"después de 3 intentos: {last_error}"
+                )
+        else:
+            order.estado = wait.until(
+                lambda browser: (state if _accepted_status(state := read_state(browser)) else False),
+                message=f"No se confirmó aceptación del pedido {order.order_id}",
+            )
         self._capture_shipments_from_shipping_tab(driver, order)
 
         # Abrir pestaña 'Documentos'
