@@ -1764,9 +1764,9 @@ class LiverpoolService:
                         next((state for state in states if _accepted_status(state)), False))
 
         order.estado = wait.until(read_state, message="Estado del pedido no reconocido")
-        accept_btn = None
-        if _pending_status(order.estado):
-            accept_btn = wait.until(EC.element_to_be_clickable((By.ID, "btn_order_accept")))
+        # No esperes el botón aquí: en pedidos lentos aparece después del chip
+        # de estado. La espera forma parte del ciclo de reintentos de abajo.
+        accept_btn = _pending_status(order.estado)
 
         if accept_btn is not None:
             # El aviso de precios/cantidades/plazo/envío es informativo y queda
