@@ -1269,6 +1269,44 @@ class LiverpoolService:
             # desde el flujo de procesamiento, no durante la unión.
             self._merge_labels_for_day(batch, day_dir, phase_label="F3")
 
+    def merge_days_pdfs(self, selected_dates: List[str]) -> Path:
+        """Combina pedidos, manifiestos y guías de varios días en un PDF opcional."""
+        dates = list(dict.fromkeys(selected_dates))
+        if not dates:
+            raise ValueError("Selecciona al menos un día para fusionar.")
+
+        files = []
+        missing = []
+        for date in dates:
+            day_dir = self.config.base_dir / date
+            day_files = (
+                day_dir / f"PEDIDOS_{date}_print.pdf",
+                day_dir / f"MANIFIESTO_{date}.pdf",
+                day_dir / f"GUIAS_{date}.pdf",
+            )
+            missing.extend(str(path) for path in day_files if not path.is_file())
+            files.extend((date, path) for path in day_files if path.is_file())
+
+        if missing:
+            raise FileNotFoundError(
+                "No se puede fusionar: faltan archivos de una o más fechas:\n"
+                + "\n".join(missing)
+            )
+
+        first, last = dates[0], dates[-1]
+        output = self.config.base_dir / f"PAQUETE_ENVIO_{first}_A_{last}.pdf"
+        merger = PdfMerger()
+        try:
+            for date, path in files:
+                merger.append(str(path))
+                self.log(f"  [INFO PDF] Añadido {path.name} ({date}) al paquete único.")
+            with output.open("wb") as stream:
+                merger.write(stream)
+        finally:
+            merger.close()
+        self.log(f"  [OK PDF] Paquete de {len(dates)} día(s) creado: {output}")
+        return output
+
     def send_print_files_and_copy_guides(self, selected_dates: List[str]) -> dict:
         """Envía el PDF *_print de cada fecha y copia sus guías unidas a imprimir."""
         return send_print_files_and_copy_guides(self.config.base_dir, selected_dates, self.log)

@@ -201,6 +201,11 @@ class LiverpoolViewModel:
         self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
         self._record_history("merge_labels", selected_dates)
 
+    def merge_days_pdfs(self, selected_dates: List[str]):
+        output = self.service.merge_days_pdfs(selected_dates)
+        self._record_history("merge_days_pdfs", selected_dates, {"output": str(output)})
+        return output
+
     def send_print_files_and_copy_guides(self, selected_dates: List[str], *, validate=True) -> dict:
         self._ensure_lot()
         self.export_manifests(selected_dates)

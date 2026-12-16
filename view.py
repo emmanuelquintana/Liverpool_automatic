@@ -297,6 +297,11 @@ class MainScreen(ctk.CTkFrame):
             command=self.on_send_print_click, fg_color="#166534", hover_color="#14532d", **btn_params)
         self.btn_send_print.pack(fill="x", padx=20, pady=5)
 
+        self.btn_merge_days_pdf = ctk.CTkButton(
+            self.actions_frame, text="📚 Fusionar días en un PDF único",
+            command=self.on_merge_days_pdf_click, fg_color="#0f766e", hover_color="#115e59", **btn_params)
+        self.btn_merge_days_pdf.pack(fill="x", padx=20, pady=5)
+
         self.btn_scan_email_folder = ctk.CTkButton(
             self.actions_frame, text="✉ Escanear carpeta de PDF para correo",
             command=self.on_scan_email_folder_click, fg_color="#166534", hover_color="#14532d", **btn_params)
@@ -355,7 +360,7 @@ class MainScreen(ctk.CTkFrame):
 
         self._action_buttons = [
             self.btn_scan, self.btn_process, self.btn_accept, self.btn_download,
-            self.btn_auto_2_3, self.btn_merge, self.btn_send_print, self.btn_scan_email_folder,
+            self.btn_auto_2_3, self.btn_merge, self.btn_send_print, self.btn_merge_days_pdf, self.btn_scan_email_folder,
             self.btn_missing_guides,
             self.btn_load_shipments_json, self.btn_sync_shipments, self.btn_upload_portal,
             self.btn_manifest, self.btn_manifest_upload, self.btn_choose_base_dir,
@@ -364,7 +369,7 @@ class MainScreen(ctk.CTkFrame):
         ]
         self._order_date_buttons = (
             self.btn_process, self.btn_accept, self.btn_download, self.btn_auto_2_3,
-            self.btn_merge, self.btn_send_print, self.btn_sync_shipments,
+            self.btn_merge, self.btn_send_print, self.btn_merge_days_pdf, self.btn_sync_shipments,
             self.btn_upload_portal, self.btn_manifest, self.btn_process_old,
         )
 
@@ -969,6 +974,42 @@ class MainScreen(ctk.CTkFrame):
             )
             self.controller.append_log("=== Envío y copia completados ===")
             self.controller.after(0, lambda: show_success(self, "Proceso completado", message))
+
+        self._run_action(_do, post_ui=_after)
+
+    def on_merge_days_pdf_click(self):
+        selected_dates = self._get_selected_dates()
+        if not selected_dates:
+            show_warning(self, "Sin fechas", "Selecciona los días que quieres fusionar.")
+            return
+        if not show_confirm(
+            self,
+            "Fusionar días",
+            "Se combinarán los PDFs de pedidos, manifiestos y guías de las fechas seleccionadas "
+            "en un solo archivo. No se enviará ningún correo.\n\n"
+            f"Fechas: {', '.join(selected_dates)}\n\n¿Continuar?",
+        ):
+            return
+
+        result_holder = [None]
+        self.controller.append_log(
+            f"=== Fusionando PDFs de días: {', '.join(selected_dates)} ==="
+        )
+
+        def _do():
+            result_holder[0] = self.vm.merge_days_pdfs(selected_dates)
+
+        def _after():
+            output = result_holder[0]
+            self.controller.append_log(f"=== PDF único creado: {output} ===")
+            self.controller.after(
+                0,
+                lambda: show_success(
+                    self,
+                    "PDF único creado",
+                    f"Se combinaron pedidos, manifiestos y guías.\n\n{output}",
+                ),
+            )
 
         self._run_action(_do, post_ui=_after)
 
