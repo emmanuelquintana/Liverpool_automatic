@@ -1826,7 +1826,7 @@ class LiverpoolService:
         # de estado. La espera forma parte del ciclo de reintentos de abajo.
         accept_btn = _pending_status(order.estado)
 
-        if accept_btn is not None:
+        if accept_btn:
             # El aviso de precios/cantidades/plazo/envío es informativo y queda
             # dentro de la página; no debe tratarse como una confirmación modal.
             # Aun así, el portal puede tardar en cambiar el chip de estado o
