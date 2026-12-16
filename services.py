@@ -561,6 +561,33 @@ class LiverpoolService:
         except Exception:
             return ""
 
+    def _wait_for_expected_detail(self, driver, wait, expected_order_id: str):
+        """Espera a que la SPA termine de reemplazar el detalle anterior."""
+        wait.until(
+            EC.presence_of_element_located(
+                (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
+            )
+        )
+        try:
+            wait.until(
+                lambda browser: self._get_order_id_from_detail(browser) == expected_order_id,
+                message=f"El detalle no cargó el pedido esperado {expected_order_id}",
+            )
+        except TimeoutException as error:
+            actual_order_id = self._get_order_id_from_detail(driver)
+            try:
+                current_url = driver.current_url
+            except Exception:
+                current_url = "desconocida"
+            raise RuntimeError(
+                f"ID de detalle incorrecto para {expected_order_id}; "
+                f"se observó {actual_order_id or '<vacío>'}; URL={current_url}"
+            ) from error
+        self.log(
+            f"  [TRACE DETALLE] ID confirmado: esperado={expected_order_id}, "
+            f"real={self._get_order_id_from_detail(driver)}"
+        )
+
     @staticmethod
     def _items_signature(items: List[OrderItem]):
         return tuple((item.title, item.qty, item.sku_oferta, item.talla) for item in items)
@@ -1480,9 +1507,7 @@ class LiverpoolService:
         )
         try:
             driver.get(order.url)
-            wait.until(EC.presence_of_element_located(
-                (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
-            ))
+            self._wait_for_expected_detail(driver, wait, order.order_id)
             try:
                 order.items = self._get_items_from_detail(driver)
                 self._take_item_screenshots(driver, order, day_dir)
@@ -1762,14 +1787,7 @@ class LiverpoolService:
         """
         # Ir al detalle
         driver.get(order.url)
-        wait.until(
-            EC.presence_of_element_located(
-                (By.XPATH, "//h4[contains(normalize-space(.),'Pedido n.')]")
-            )
-        )
-
-        if self._get_order_id_from_detail(driver) != order.order_id:
-            raise RuntimeError(f"ID de detalle incorrecto para {order.order_id}")
+        self._wait_for_expected_detail(driver, wait, order.order_id)
 
         def read_state(browser):
             states = [chip.text.strip() for chip in browser.find_elements(By.XPATH, "//span[contains(@class,'MuiChip-label')]")]
