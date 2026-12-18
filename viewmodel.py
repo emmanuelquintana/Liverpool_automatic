@@ -145,9 +145,12 @@ class LiverpoolViewModel:
             self.service.accept_and_download_labels(self.days, selected_dates)
         finally:
             self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
+            self._log_proxy(
+                "[MANIFIESTO] Descarga terminada; regenerando números de guía y manifiesto..."
+            )
+            self.export_manifests(selected_dates)
         stats = self.get_batch_stats(selected_dates)
         self._record_history("accept_download", selected_dates, stats)
-        self.export_manifests(selected_dates)
         self.validate_integrity(selected_dates, "complete")
 
     def download_labels(self, selected_dates: List[str]):
