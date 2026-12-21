@@ -141,7 +141,26 @@ class LiverpoolViewModel:
             raise RuntimeError("Primero ejecuta el escaneo de órdenes (Fase 1).")
         self._reset_cancel()
         self._ensure_lot()
+        needs_details = any(
+            order.status != "ok"
+            or not order.items
+            or any(
+                item.qty <= 0
+                or not item.screenshot_path
+                or not item.screenshot_path.is_file()
+                for item in order.items
+            )
+            for date in selected_dates
+            for order in (self.days.get(date).orders if self.days.get(date) else [])
+        )
         try:
+            if needs_details:
+                self._log_proxy(
+                    "[FASE 2] Faltan detalles/capturas; procesando pedidos antes de aceptar..."
+                )
+                self.service.process_details_dry_run(self.days, selected_dates)
+                self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)
+                self._log_proxy("[FASE 2] Detalles listos; iniciando aceptación y descarga...")
             self.service.accept_and_download_labels(self.days, selected_dates)
         finally:
             self.service.save_orders_to_json(self.days, AUTO_SAVE_PATH)

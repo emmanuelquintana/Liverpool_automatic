@@ -41,6 +41,12 @@ from config import (
     TIMEOUT,
 )
 
+_WORKER_MARKERS = {1: "🔵", 2: "🟢", 3: "🟣"}
+
+
+def _worker_marker(number: int) -> str:
+    return _WORKER_MARKERS.get(number, "⚪")
+
 
 def _normalize_status(value):
     return " ".join("".join(c for c in unicodedata.normalize("NFKD", str(value or ""))
@@ -833,7 +839,9 @@ class LiverpoolService:
                         download_dir=download_root / f"browser-{number}"),
                 input_callback=self.input_callback, cancel_event=self.cancel_event,
             )
-            worker.log = lambda message: self.log(f"[Detalles navegador {number}] {message}")
+            worker.log = lambda message: self.log(
+                f"[Detalles {_worker_marker(number)} navegador {number}] {message}"
+            )
             driver = None
             try:
                 with startup_lock:
@@ -1027,7 +1035,9 @@ class LiverpoolService:
                 replace(self.config, edge_user_data_dir=profile,
                         download_dir=download_root / f"browser-{number}"),
                 input_callback=self.input_callback, cancel_event=self.cancel_event)
-            worker.log = lambda message: self.log(f"[Navegador {number}] {message}")
+            worker.log = lambda message: self.log(
+                f"[Aceptación {_worker_marker(number)} navegador {number}] {message}"
+            )
             driver = None
             assigned = {}
             try:
@@ -1675,7 +1685,9 @@ class LiverpoolService:
                         download_dir=download_root / f"browser-{number}"),
                 input_callback=self.input_callback, cancel_event=self.cancel_event,
             )
-            worker.log = lambda message: self.log(f"[Atrasados navegador {number}] {message}")
+            worker.log = lambda message: self.log(
+                f"[Atrasados {_worker_marker(number)} navegador {number}] {message}"
+            )
             driver = None
             assigned = {}
             try:

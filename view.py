@@ -710,7 +710,7 @@ class MainScreen(ctk.CTkFrame):
         )
         if not show_confirm(
             self, "Confirmar Fase 2",
-            f"Se van a ACEPTAR {total} pedidos en Liverpool.\n"
+            f"Se procesarán detalles, se ACEPTARÁN y descargarán las guías de {total} pedidos en Liverpool.\n"
             f"Fechas: {', '.join(selected_dates)}\n\n¿Continuar?"
         ):
             return
@@ -1251,8 +1251,14 @@ class ReprocessScreen(ctk.CTkFrame):
 
     def update_progress(self, current: int, total: int, label: str = ""):
         if total > 0:
-            self.progress_bar.set(current / total)
+            # El contador de pedidos puede llegar al total mientras aún
+            # continúan reintentos, manifiestos y PDFs finales. El 100% lo
+            # reserva _finish cuando la acción completa realmente terminó.
+            fraction = current / total
+            self.progress_bar.set(min(fraction, 0.96) if current >= total else fraction)
         txt = f"{label}  ({current}/{total})" if label else f"Procesando {current}/{total}"
+        if current >= total:
+            txt += " · finalizando archivos..."
         self.progress_label.configure(text=txt, text_color="white")
 
     def _on_cancel_click(self):
